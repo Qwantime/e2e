@@ -414,7 +414,10 @@ function planProjectFiles(
   if (framework?.kind === 'app') {
     clack.log.info(describeApp(framework, manager));
   } else if (framework?.kind === 'unsupported') {
-    clack.log.warn(`Found ${framework.framework}, but ${framework.reason}; set the web engine's app.url, or add a server() service and open it with web({ app: { service } }) in e2e.config.ts, see ${DOCS_URL}${framework.docs}`);
+    const advice = framework.url === undefined
+      ? "set the web engine's app.url, or add a server() service and open it with web({ app: { service } }) in e2e.config.ts"
+      : 'start it yourself and set APP_URL to its https:// URL';
+    clack.log.warn(`Found ${framework.framework}, but ${framework.reason}; ${advice}, see ${DOCS_URL}${framework.docs}`);
   }
   const fixturePath = path.join(cwd, 'tests', `${TEST_FIXTURE_NAME}.ts`);
   const fixtureRelative = posixRelative(cwd, fixturePath);

@@ -36,7 +36,8 @@ describe('detectFramework', () => {
     ['concurrently "next dev -p 4300" "tsc --watch"', 4300],
     ['next dev -p 4400 && echo ready', 4400],
     ['node scripts/preflight.js && next dev --port 4500', 4500],
-    ['concurrently "next dev -p 4600" "node scripts/api.js --experimental-https"', 4600],
+    ['concurrently -n "web,api" "next dev -p 4600" "node scripts/next-api.js --experimental-https"', 4600],
+    ['next dev -p 4700 --experimental-https-key ./key.pem --experimental-https-cert ./cert.pem', 4700],
     ['next dev', 3000],
     ['turbo run dev', 3000],
   ])('reads the port of %j as %d', (dev, port) => {
@@ -67,7 +68,19 @@ describe('detectFramework', () => {
     ['next dev --experimental-https', 3000],
     ['cross-env NODE_ENV=development next dev -p 3100 --experimental-https --experimental-https-key ./key.pem --experimental-https-cert ./cert.pem', 3100],
     ['concurrently "next dev --experimental-https" "tsc --watch"', 3000],
-  ])('cannot start an app whose dev script is %j, which answers only over HTTPS on %d', (dev, port) => {
+    ['concurrently "cd web && next dev --experimental-https" "tsc --watch"', 3000],
+    ['concurrently "json-server --port 4000 db.json" "next dev -p 3100 --experimental-https"', 3100],
+    ['concurrently "PORT=4000 node scripts/api.js" "next dev --experimental-https"', 3000],
+    ['PORT=3100 node_modules/.bin/next dev --experimental-https', 3100],
+    ['next dev --port "3100" --experimental-https', 3100],
+    ['next dev -H "0.0.0.0" --experimental-https -p "3100"', 3100],
+    ['concurrently -n "api,web" "json-server --port 4000 db.json" "next dev -p 3100 --experimental-https"', 3100],
+    [`sh -c 'concurrently "json-server --port 4000 db.json" "next dev -p 3100 --experimental-https"'`, 3100],
+    ['concurrently "(cd web && next dev -p 3100 --experimental-https)" "tsc --watch"', 3100],
+    ['npx next@latest dev -p 3100 --experimental-https', 3100],
+    ["PORT=3100 NODE_OPTIONS='--inspect' next dev --experimental-https", 3100],
+    ['next dev -p $PORT --experimental-https', 3000],
+  ])('cannot start an app whose dev script is %j, and suggests https on port %d', (dev, port) => {
     expect(detectIn({ dependencies: { next: '*' }, scripts: { dev } })).toEqual({
       kind: 'unsupported',
       framework: 'Next.js',

@@ -53,6 +53,10 @@ your app, and prints what it wrote:
 Found Next.js: the web target starts npm run dev on http://localhost:3000, and npm run start in CI after npm run build
 ```
 
+If `dev` runs `next dev --experimental-https`, the target reads `APP_URL`
+instead, because a `server()` service waits for the app over HTTP. Start the
+app yourself and set `APP_URL` to its `https://` URL.
+
 ## Start the app from the config
 
 A [`server()`](/reference/config#server) service starts your app and waits until
