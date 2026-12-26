@@ -1,5 +1,5 @@
 import type { Detection, Framework, FrameworkManifest, ProductionScripts } from '../frameworks.ts';
-import { commandsOf, declares, DEV_SCRIPT, fixedPort } from './scripts.ts';
+import { commandsOf, declares, DEV_SCRIPT, fixedPort, launchesQuotedText } from './scripts.ts';
 
 const NAME = 'Next.js';
 const DOCS = '/frameworks/nextjs';
@@ -9,7 +9,8 @@ const START_SCRIPT = 'start';
 const PORT_FLAGS = new Set(['--port', '-p']);
 const HTTPS_FLAG = '--experimental-https';
 const NEXT_BINARY = /(?:^|\/)next(?:@.+|\.cmd)?$/u;
-const QUOTED = /"([^"]*)"|'([^']*)'/gu;
+const PART = /"([^"]*)"|'([^']*)'|[^"']+/gu;
+const COMMAND = /(?:"[^"]*"|'[^']*'|[^"'&|;])+/gu;
 
 export const nextjs: Framework = {
   claims: (manifest) => declares(manifest, 'next'),
@@ -57,14 +58,21 @@ function httpsCommand(script: string): string[] | undefined {
 }
 
 function nestedCommands(script: string): string[][] {
-  const nested: string[] = [];
-  const outer = script.replace(QUOTED, (_quoted, double?: string, single?: string) => {
-    const text = double ?? single ?? '';
-    if (!/\s/u.test(text)) return text;
-    nested.push(text);
-    return ' ';
+  return (script.match(COMMAND) ?? []).flatMap((command) => {
+    const nested: string[] = [];
+    let outer = '';
+    for (const [part, double, single] of command.matchAll(PART)) {
+      const quoted = double ?? single;
+      const spaced = quoted !== undefined && /\s/u.test(quoted);
+      if (spaced && launchesQuotedText(words(outer))) nested.push(quoted);
+      outer += spaced ? ' ' : quoted ?? part;
+    }
+    return [...nested.flatMap(nestedCommands), words(outer)];
   });
-  return [...nested.flatMap(nestedCommands), ...commandsOf(outer.replace(/[()]/gu, ' '))];
+}
+
+function words(command: string): string[] {
+  return command.match(/[^()\s]+/gu) ?? [];
 }
 
 function portSetting(tokens: readonly string[]): string | undefined {
