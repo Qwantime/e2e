@@ -1945,6 +1945,15 @@ export default defineConfig({`);
       expect(output()).toContain('APP_URL=http://localhost:3000 npm run test:e2e');
     });
 
+    it('names the HTTPS URL when next dev serves HTTPS, and does not start a command on the HTTP one', async () => {
+      nextApp({ dev: 'next dev -p 3100 --experimental-https' });
+      vi.stubEnv('AI_GATEWAY_API_KEY', 'key');
+      vi.stubEnv('APP_URL', undefined);
+      expect(await init(dir, { yes: true, install: true, continueWith: ['e2e', 'explore', 'Check out'] })).toMatchObject({ ready: false });
+      expect(output()).toContain('Found Next.js, but the dev script serves the app over HTTPS; ');
+      expect(output()).toContain('APP_URL=https://localhost:3100 npm exec -- e2e explore ');
+    });
+
     it('leaves a config with no web engine alone', async () => {
       vi.spyOn(os, 'platform').mockReturnValue('linux');
       nextApp();

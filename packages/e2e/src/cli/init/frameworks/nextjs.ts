@@ -1,5 +1,5 @@
 import type { Detection, Framework, FrameworkManifest, ProductionScripts } from '../frameworks.ts';
-import { commandsOf, declares, DEV_SCRIPT, fixedPort } from './scripts.ts';
+import { commandsOf, declares, DEV_SCRIPT, fixedPort, launchedCommands } from './scripts.ts';
 
 const NAME = 'Next.js';
 const DOCS = '/frameworks/nextjs';
@@ -18,12 +18,12 @@ export const nextjs: Framework = {
     if (dev === undefined) {
       return { kind: 'unsupported', framework: NAME, docs: DOCS, reason: `package.json has no ${DEV_SCRIPT} script` };
     }
-    if (commandsOf(dev).some((command) => command.includes('next') && command.includes(HTTPS_FLAG))) {
-      return { kind: 'unsupported', framework: NAME, docs: DOCS, reason: `the ${DEV_SCRIPT} script serves the app over HTTPS` };
-    }
     const port = scriptPort(dev);
     if (port === undefined) {
       return { kind: 'unsupported', framework: NAME, docs: DOCS, reason: `init cannot read a fixed port from the ${DEV_SCRIPT} script` };
+    }
+    if (launchedCommands(dev).some((command) => command.includes('next') && command.includes(HTTPS_FLAG))) {
+      return { kind: 'unsupported', framework: NAME, docs: DOCS, reason: `the ${DEV_SCRIPT} script serves the app over HTTPS`, url: `https://localhost:${port}` };
     }
     const start = scripts[START_SCRIPT];
     const production = scripts[BUILD_SCRIPT] !== undefined && start !== undefined && scriptPort(start) === port;

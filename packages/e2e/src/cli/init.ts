@@ -200,7 +200,7 @@ export async function init(root: string, options: InitOptions = {}): Promise<Ini
   const { engines, model, manager, given, skillDirs, skillInstalls, mcpFiles, mcpRegistrations } = setup;
   const project = planProjectFiles(cwd, pkg, existingConfig, example, setup);
   if (project === undefined) return done('invalid-project', 2);
-  const { files, manifest, app, scaffold, existingConfigText } = project;
+  const { files, manifest, app, devUrl, scaffold, existingConfigText } = project;
 
   const repositoryRoot = findRepositoryRoot(cwd, root);
   const pipeline = await choosePipeline({ cwd, repositoryRoot, existingConfig, manifest, engines, given, options, facts });
@@ -255,7 +255,7 @@ export async function init(root: string, options: InitOptions = {}): Promise<Ini
   if (!javascript && !existsSync(path.join(cwd, 'tsconfig.json'))) {
     clack.log.info('No tsconfig.json; add one for editor completions on e2e.config.ts and tests/');
   }
-  const { outro, ready } = nextSteps({ options, install, manager, engines, model, app, example, manifest, existingConfig, needsAppUrl: scaffold?.needsAppUrl === true });
+  const { outro, ready } = nextSteps({ options, install, manager, engines, model, app, example, manifest, existingConfig, needsAppUrl: scaffold?.needsAppUrl === true, devUrl });
   clack.outro(outro);
   if (!ready && process.stdout.isTTY === true && !isCiMode(process.env)) process.stdout.write(initStarStrip(process.stdout.columns));
   return done('scaffolded', 0, ready);
@@ -460,7 +460,8 @@ function planProjectFiles(
     ...(plannedFixture === undefined ? [] : [plannedFixture]),
     ...newTests.map((test) => ({ ...test, existing: false })),
   ];
-  return { files, manifest, app, scaffold, existingConfigText };
+  const devUrl = framework?.kind === 'unsupported' ? framework.url : undefined;
+  return { files, manifest, app, devUrl, scaffold, existingConfigText };
 }
 
 async function choosePipeline(input: {
@@ -532,8 +533,9 @@ function nextSteps(input: {
   manifest: PackageManifest;
   existingConfig: string | undefined;
   needsAppUrl: boolean;
+  devUrl: string | undefined;
 }): { outro: string; ready: boolean } {
-  const { options, install, manager, engines, model, app, example, manifest, existingConfig, needsAppUrl } = input;
+  const { options, install, manager, engines, model, app, example, manifest, existingConfig, needsAppUrl, devUrl } = input;
   const runCommand = /^e2e run(?:\s|$)/u.test(manifest.scripts?.[RUN_SCRIPT] ?? '')
     ? runScriptCommand(manager, RUN_SCRIPT)
     : execCommand(manager, 'e2e run');
@@ -555,16 +557,16 @@ function nextSteps(input: {
   const before = [...setup, ...(signInStep === undefined ? [] : [signInStep]), ...appSteps];
   if (options.continueWith !== undefined) {
     const command = options.continueWith.map(shellArgument).join(' ');
-    if (setup.length === 0 && appSteps.length === 0) {
+    if (setup.length === 0 && appSteps.length === 0 && (devUrl === undefined || process.env['APP_URL'] !== undefined)) {
       if (app !== undefined) return { outro: `Starting ${command} on ${app.url}`, ready: true };
       const target = needsAppUrl ? ` on ${process.env['APP_URL'] ?? 'http://localhost:3000'} (set APP_URL for another URL)` : '';
       return { outro: `Starting ${command}${target}`, ready: true };
     }
-    const appUrl = needsAppUrl && process.env['APP_URL'] === undefined ? 'APP_URL=http://localhost:3000 ' : '';
+    const appUrl = needsAppUrl && process.env['APP_URL'] === undefined ? `APP_URL=${devUrl ?? 'http://localhost:3000'} ` : '';
     return { outro: `Next: ${[...before, `${appUrl}${execCommand(manager, command)}`].join(', then ')}`, ready: false };
   }
   const last = example === undefined ? runCommand : runScriptCommand(manager, example.script);
-  const appUrl = example === undefined && needsAppUrl ? 'APP_URL=http://localhost:3000 ' : '';
+  const appUrl = example === undefined && needsAppUrl ? `APP_URL=${devUrl ?? 'http://localhost:3000'} ` : '';
   return { outro: `Next: ${[...before, `${appUrl}${last}`].join(', then ')}`, ready: false };
 }
 

@@ -26,6 +26,7 @@ interface UnsupportedFramework {
   readonly framework: string;
   readonly docs: string;
   readonly reason: string;
+  readonly url?: string;
 }
 
 export type Detection = FrameworkApp | UnsupportedFramework;
