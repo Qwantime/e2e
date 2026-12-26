@@ -222,9 +222,10 @@ it wrote:
   [CI pipeline](#ci-pipeline) from `init` runs `build` before the tests.
   Otherwise, CI runs `dev` too.
 
-Without a `dev` script, or with a port that isn't a fixed number (such as
-`$PORT`) or that another command in the script sets, the target reads
-`APP_URL` as in any other project, and `init` says what to set.
+Without a `dev` script, with a port that isn't a fixed number (such as
+`$PORT`) or that another command in the script sets, or with
+`--experimental-https`, the target reads `APP_URL` as in any other project,
+and `init` says what to set.
 
 <a id="vite-apps" />
 ##### Vite apps

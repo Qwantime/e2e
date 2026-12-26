@@ -62,6 +62,19 @@ describe('detectFramework', () => {
     },
   );
 
+  it.each([
+    'next dev --experimental-https',
+    'cross-env NODE_ENV=development next dev -p 3100 --experimental-https --experimental-https-key ./key.pem --experimental-https-cert ./cert.pem',
+    'concurrently "next dev --experimental-https" "tsc --watch"',
+  ])('cannot start an app whose dev script is %j, which answers only over HTTPS', (dev) => {
+    expect(detectIn({ dependencies: { next: '*' }, scripts: { dev } })).toEqual({
+      kind: 'unsupported',
+      framework: 'Next.js',
+      docs: '/frameworks/nextjs',
+      reason: 'the dev script serves the app over HTTPS',
+    });
+  });
+
   it('cannot start an app with no dev script', () => {
     expect(detectIn({ dependencies: { next: '*' }, scripts: { build: 'next build' } })).toMatchObject({
       kind: 'unsupported',

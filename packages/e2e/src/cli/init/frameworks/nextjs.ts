@@ -7,6 +7,7 @@ const DEFAULT_PORT = 3000;
 const BUILD_SCRIPT = 'build';
 const START_SCRIPT = 'start';
 const PORT_FLAGS = new Set(['--port', '-p']);
+const HTTPS_FLAG = '--experimental-https';
 
 export const nextjs: Framework = {
   claims: (manifest) => declares(manifest, 'next'),
@@ -16,6 +17,9 @@ export const nextjs: Framework = {
     const dev = scripts[DEV_SCRIPT];
     if (dev === undefined) {
       return { kind: 'unsupported', framework: NAME, docs: DOCS, reason: `package.json has no ${DEV_SCRIPT} script` };
+    }
+    if (commandsOf(dev).some((command) => command.includes('next') && command.includes(HTTPS_FLAG))) {
+      return { kind: 'unsupported', framework: NAME, docs: DOCS, reason: `the ${DEV_SCRIPT} script serves the app over HTTPS` };
     }
     const port = scriptPort(dev);
     if (port === undefined) {
