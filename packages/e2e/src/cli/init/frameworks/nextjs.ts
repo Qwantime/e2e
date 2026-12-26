@@ -8,6 +8,7 @@ const BUILD_SCRIPT = 'build';
 const START_SCRIPT = 'start';
 const PORT_FLAGS = new Set(['--port', '-p']);
 const HTTPS_FLAG = '--experimental-https';
+const NPX_YES = new Set(['--yes', '-y']);
 const NEXT_BINARY = /(?:^|\/)next(?:@.+|\.cmd)?$/u;
 const PART = /"([^"]*)"|'([^']*)'|[^"']+/gu;
 const COMMAND = /(?:"[^"]*"|'[^']*'|[^"'&|;])+/gu;
@@ -64,10 +65,12 @@ function nestedCommands(script: string): string[][] {
     for (const [part, double, single] of command.matchAll(PART)) {
       const quoted = double ?? single;
       const spaced = quoted !== undefined && /\s/u.test(quoted);
-      if (spaced && launchesQuotedText(words(outer))) nested.push(quoted);
+      if (spaced && launchesQuotedText(words(outer).filter((word) => !NPX_YES.has(word)))) nested.push(quoted);
       outer += spaced ? ' ' : quoted ?? part;
     }
-    return [...nested.flatMap(nestedCommands), words(outer)];
+    const own = words(outer);
+    const port = own.filter((word) => word.startsWith('PORT='));
+    return [...nested.flatMap(nestedCommands).map((inner) => [...inner, ...port]), own];
   });
 }
 

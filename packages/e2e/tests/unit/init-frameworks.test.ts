@@ -82,6 +82,9 @@ describe('detectFramework', () => {
     ['npx next@latest dev -p 3100 --experimental-https', 3100],
     ["PORT=3100 NODE_OPTIONS='--inspect' next dev --experimental-https", 3100],
     ['next dev -p $PORT --experimental-https', 3000],
+    ['npx --yes concurrently "next dev -p 3100 --experimental-https" "tsc --watch"', 3100],
+    ['PORT=3100 concurrently "next dev --experimental-https" "tsc --watch"', 3100],
+    ['PORT=4000 concurrently "PORT=3100 next dev --experimental-https" "tsc --watch"', 3100],
   ])('cannot start an app whose dev script is %j, and suggests https on port %d', (dev, port) => {
     expect(detectIn({ dependencies: { next: '*' }, scripts: { dev } })).toEqual({
       kind: 'unsupported',
