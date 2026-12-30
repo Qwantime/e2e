@@ -2070,12 +2070,14 @@ export default defineConfig({`);
     });
 
     it('leaves HTTPS development manual without matching production scripts', async () => {
+      vi.stubEnv('APP_URL', 'https://localhost:3123')
       nextApp({ dev: 'next dev -p 3100 --experimental-https', build: 'next build', start: 'next start' });
       expect((await init(dir, { yes: true, ci: 'github-actions' })).exitCode).toBe(0);
       expect(read('e2e.config.ts')).toContain("engine: web({ app: { url: process.env.APP_URL ?? 'https://localhost:3100' } }),");
       expect(read('.github/workflows/e2e.yml')).not.toContain('npm run build');
       expect(read('e2e.config.ts')).not.toContain('server(');
       expect(output()).toContain('Nothing starts the app in CI: start it before the tests and set APP_URL');
+      expect(output()).toContain('Next: npm install, then npm run test:e2e');
       expect(output()).toContain('Found Next.js, but the dev script serves the app over HTTPS; start it yourself and set APP_URL to its https:// URL, see https://e2e.com/docs/frameworks/nextjs');
     });
 

@@ -2,4 +2,4 @@
 'e2e': patch
 ---
 
-For Next.js apps using `next dev --experimental-https`, `e2e init` now suggests an HTTPS `APP_URL` for local runs and keeps the production service in CI when the build and start scripts match.
+Fix `e2e init` for `next dev --experimental-https`. Start the HTTPS server yourself and set `APP_URL` locally. CI still serves a production build when the scripts match.

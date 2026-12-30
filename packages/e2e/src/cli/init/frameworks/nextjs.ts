@@ -22,11 +22,13 @@ export const nextjs: Framework = {
     if (dev === undefined) {
       return { kind: 'unsupported', framework: NAME, docs: DOCS, reason: `package.json has no ${DEV_SCRIPT} script` };
     }
-    const https = httpsCommand(dev);
-    const port = https === undefined ? scriptPort(dev) : commandPort(https);
-    const manualDevUrl = https === undefined ? undefined : `https://localhost:${port ?? DEFAULT_PORT}`;
+    const server = nextServer(dev, DEV_SCRIPT);
+    const https = server?.https === true;
+    const port = https ? server.port : scriptPort(dev);
+    const manualDevUrl = https ? `https://localhost:${port ?? DEFAULT_PORT}` : undefined;
     const start = scripts[START_SCRIPT];
-    const production = port !== undefined && scripts[BUILD_SCRIPT] !== undefined && start !== undefined && scriptPort(start) === port;
+    const production = port !== undefined && scripts[BUILD_SCRIPT] !== undefined && start !== undefined
+      && (https ? productionPort(start) : scriptPort(start)) === port;
     if (manualDevUrl !== undefined && !production) {
       return {
         kind: 'unsupported',
@@ -56,8 +58,24 @@ export const nextjs: Framework = {
   },
 };
 
-function httpsCommand(script: string): string[] | undefined {
-  return nestedCommands(script).find((command) => command.includes(HTTPS_FLAG) && command.some((word) => NEXT_BINARY.test(word)));
+function nextServer(script: string, mode: typeof DEV_SCRIPT | typeof START_SCRIPT) {
+  let externalPort = false;
+  for (const command of nestedCommands(script)) {
+    const binary = command.findIndex((word) => NEXT_BINARY.test(word));
+    const verb = command[binary + 1];
+    const implicitDev = mode === DEV_SCRIPT && (verb === undefined || verb.startsWith('-'));
+    if (binary !== -1 && (verb === mode || implicitDev)) {
+      const port = externalPort && portSetting(command) === undefined ? undefined : commandPort(command);
+      return { https: command.includes(HTTPS_FLAG), port };
+    }
+    if ((command[0] === 'export' || command[0] === 'set') && portSetting(command) !== undefined) externalPort = true;
+  }
+  return undefined;
+}
+
+function productionPort(script: string): number | undefined {
+  const server = nextServer(script, START_SCRIPT);
+  return server === undefined ? scriptPort(script) : server.port;
 }
 
 function nestedCommands(script: string): string[][] {

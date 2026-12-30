@@ -605,7 +605,7 @@ function nextSteps(input: {
     return { outro: `Next: ${[...before, `${appUrl}${execCommand(manager, command)}`].join(', then ')}`, ready: false };
   }
   const last = example === undefined ? runCommand : runScriptCommand(manager, example.script);
-  const appUrl = example === undefined && needsAppUrl ? `APP_URL=${devUrl ?? 'http://localhost:3000'} ` : '';
+  const appUrl = example === undefined && needsAppUrl && (devUrl === undefined || process.env['APP_URL'] === undefined) ? `APP_URL=${devUrl ?? 'http://localhost:3000'} ` : '';
   return { outro: `Next: ${[...before, `${appUrl}${last}`].join(', then ')}`, ready: false };
 }
 
@@ -777,7 +777,7 @@ async function writePipeline(input: {
   }
   if (jobs.web !== undefined && !workflow.startsApp) {
     const advice = input.manualUrl === undefined
-      ? `declare it as a server() service in e2e.config.ts so the runner starts it, see ${DOCS_URL}/web#starting-your-app`
+      ? `declare it as a server() service in e2e.config.ts for HTTP. For HTTPS, start it before the tests and set APP_URL. See ${DOCS_URL}/web#starting-your-app`
       : 'start it before the tests and set APP_URL to its HTTPS address';
     clack.log.warn(`Nothing starts the app in CI: ${advice}`);
   }
