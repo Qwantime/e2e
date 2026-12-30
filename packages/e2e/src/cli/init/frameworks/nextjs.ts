@@ -14,6 +14,8 @@ const SHELL_BUILTINS = new Set(['echo', 'printf', 'cd']);
 const NEXT_BINARY = /(?:^|\/)next(?:@.+|\.cmd)?$/u;
 const PART = /"([^"]*)"|'([^']*)'|[^"']+/gu;
 const COMMAND = /(?:"[^"]*"|'[^']*'|[^"'&|;])+/gu;
+const CONCURRENTLY_ARGS = /(?<=(?:^|\s)concurrently\s).*/u;
+const QUOTED_ARG = /((?:-n|--names)[\s=]+)?("[^"]*"|'[^']*')/gu;
 
 export const nextjs: Framework = {
   claims: (manifest) => declares(manifest, 'next'),
@@ -113,8 +115,24 @@ function portSetting(tokens: readonly string[]): string | undefined {
   return variable;
 }
 
+function runsNext(script: string): boolean {
+  return commandsOf(script).some((command) => command.includes('next'));
+}
+
+function withoutSiblings(script: string): string {
+  return script.replace(CONCURRENTLY_ARGS, (args) => {
+    let found = false;
+    const kept = args.replace(QUOTED_ARG, (text, names: string | undefined, command: string) => {
+      const next = names === undefined && runsNext(command);
+      found ||= next;
+      return next ? text : '';
+    });
+    return found ? kept : args;
+  });
+}
+
 function scriptPort(script: string): number | undefined {
-  const commands = commandsOf(script);
+  const commands = commandsOf(withoutSiblings(script));
   const server = commands.findIndex((command) => command.includes('next'));
   if (server !== -1 && commands.some((command, index) => index !== server && portSetting(command) !== undefined)) return undefined;
   return commandPort(server === -1 ? commands.flat() : commands[server] ?? []);
