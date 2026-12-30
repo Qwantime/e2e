@@ -2057,6 +2057,7 @@ export default defineConfig({`);
 
     it('keeps the production build in CI when Next.js uses HTTPS for development', async () => {
       vi.stubEnv('CI', undefined);
+      vi.stubEnv('APP_URL', undefined);
       nextApp({ dev: 'next dev -p 3100 --experimental-https', build: 'next build', start: 'next start -p 3100' });
       expect((await init(dir, { yes: true, ci: 'github-actions' })).exitCode).toBe(0);
       const config = read('e2e.config.ts');
@@ -2070,7 +2071,7 @@ export default defineConfig({`);
     });
 
     it('leaves HTTPS development manual without matching production scripts', async () => {
-      vi.stubEnv('APP_URL', 'https://localhost:3123')
+      vi.stubEnv('APP_URL', 'https://localhost:3123');
       nextApp({ dev: 'next dev -p 3100 --experimental-https', build: 'next build', start: 'next start' });
       expect((await init(dir, { yes: true, ci: 'github-actions' })).exitCode).toBe(0);
       expect(read('e2e.config.ts')).toContain("engine: web({ app: { url: process.env.APP_URL ?? 'https://localhost:3100' } }),");

@@ -9,6 +9,8 @@ const START_SCRIPT = 'start';
 const PORT_FLAGS = new Set(['--port', '-p']);
 const HTTPS_FLAG = '--experimental-https';
 const RUNNER_FLAGS = new Set(['--yes', '-y', '--']);
+const NON_DEV_COMMANDS = new Set(['build', START_SCRIPT, 'export', 'lint', 'info', 'telemetry', 'typegen', 'experimental-test', 'experimental-analyze']);
+const SHELL_BUILTINS = new Set(['echo', 'printf', 'cd']);
 const NEXT_BINARY = /(?:^|\/)next(?:@.+|\.cmd)?$/u;
 const PART = /"([^"]*)"|'([^']*)'|[^"']+/gu;
 const COMMAND = /(?:"[^"]*"|'[^']*'|[^"'&|;])+/gu;
@@ -63,7 +65,7 @@ function nextServer(script: string, mode: typeof DEV_SCRIPT | typeof START_SCRIP
   for (const command of nestedCommands(script)) {
     const binary = command.findIndex((word) => NEXT_BINARY.test(word));
     const verb = command[binary + 1];
-    const implicitDev = mode === DEV_SCRIPT && (verb === undefined || verb.startsWith('-'));
+    const implicitDev = mode === DEV_SCRIPT && !NON_DEV_COMMANDS.has(verb ?? '');
     if (binary !== -1 && (verb === mode || implicitDev)) {
       const port = externalPort && portSetting(command) === undefined ? undefined : commandPort(command);
       return { https: command.includes(HTTPS_FLAG), port };
@@ -89,7 +91,7 @@ function nestedCommands(script: string): string[][] {
       outer += spaced ? ' ' : quoted ?? part;
     }
     const own = words(outer.replace(/(?:^|\s)#.*$/u, ''));
-    if (own[0] === 'echo' || own[0] === 'printf') return [];
+    if (SHELL_BUILTINS.has(own[0] ?? '')) return [];
     const port = own.filter((word) => word.startsWith('PORT='));
     return [...nested.flatMap(nestedCommands).map((inner) => [...inner, ...port]), own];
   });

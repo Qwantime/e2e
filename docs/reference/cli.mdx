@@ -227,7 +227,7 @@ it wrote:
 For `next dev --experimental-https`, start the dev server yourself and set
 `APP_URL` to its HTTPS address. The production build and start steps in CI
 still apply when the scripts above match. Otherwise, start the app in CI
-and set `APP_URL` there too. For scripts running several servers, `init`
+and set `APP_URL` there too. For HTTPS development with several servers, `init`
 looks for the first Next.js dev command and compares its port with the
 first Next.js start command. Set `APP_URL` explicitly for a custom host
 or a port that the wizard cannot determine.

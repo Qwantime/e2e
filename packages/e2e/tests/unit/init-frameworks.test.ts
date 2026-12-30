@@ -37,6 +37,7 @@ describe('detectFramework', () => {
     ['next dev -p 4400 && echo ready', 4400],
     ['next dev -p 3100 # --experimental-https', 3100],
     ['concurrently "next dev -p 3100" "next dev auth -p 3200 --experimental-https"', 3100],
+    ['concurrently "next ./web -p 3100" "next dev auth -p 3200 --experimental-https"', 3100],
     ['node scripts/preflight.js && next dev --port 4500', 4500],
     ['concurrently -n "web,api" "next dev -p 4600" "node scripts/next-api.js --experimental-https"', 4600],
     ['next dev -p 4700 --experimental-https-key ./key.pem --experimental-https-cert ./cert.pem', 4700],
@@ -74,6 +75,7 @@ describe('detectFramework', () => {
     ['cross-env NODE_ENV=development next dev -p 3100 --experimental-https --experimental-https-key ./key.pem --experimental-https-cert ./cert.pem', 3100],
     ['concurrently "next dev --experimental-https" "tsc --watch"', 3000],
     ['concurrently "cd web && next dev --experimental-https" "tsc --watch"', 3000],
+    ['concurrently "cd apps/next && next dev -p 3100 --experimental-https" "npm run api"', 3100],
     ['concurrently "json-server --port 4000 db.json" "next dev -p 3100 --experimental-https"', 3100],
     ['concurrently "PORT=4000 node scripts/api.js" "next dev --experimental-https"', 3000],
     ['PORT=3100 node_modules/.bin/next dev --experimental-https', 3100],
@@ -113,11 +115,16 @@ describe('detectFramework', () => {
     expect(production({ dev: 'concurrently "json-server --port 4000 db.json" "next dev -p 3100 --experimental-https"', build: 'next build', start: 'next start -p 3100' })).toEqual({ build: 'build', start: 'start' });
     expect(production({ dev: 'next dev -p $PORT --experimental-https', build: 'next build', start: 'next start' })).toBeUndefined();
     expect(production({ ...NEXT_SCRIPTS, dev: 'export PORT=3100 && next dev --experimental-https' })).toBeUndefined();
-    expect(production({
+    const scripts = {
       dev: 'concurrently "json-server --port 4000 db.json" "next dev -p 3100 --experimental-https"',
       build: 'next build',
       start: 'concurrently "json-server --port 4000 db.json" "next start -p 3100"',
-    })).toEqual({ build: 'build', start: 'start' });
+    };
+    expect(detectIn({ dependencies: { next: '*' }, scripts })).toMatchObject({
+      url: 'http://localhost:3100',
+      manualDevUrl: 'https://localhost:3100',
+      production: { build: 'build', start: 'start' },
+    });
     expect(production({ dev: 'next dev -p 3100', build: 'next build', start: 'next start' })).toBeUndefined();
     expect(production({ dev: 'next dev', build: 'next build', start: 'next start -p $PORT' })).toBeUndefined();
     expect(production({ dev: 'next dev', start: 'next start' })).toBeUndefined();
