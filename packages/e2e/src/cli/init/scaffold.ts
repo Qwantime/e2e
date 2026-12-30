@@ -47,6 +47,13 @@ function scriptServer(manager: PackageManager, script: string, url: URL, reuse: 
 
 function appServices({ app, manager }: ScaffoldApp): string {
   const url = new URL(app.url);
+  if (app.manualDevUrl !== undefined && app.production !== undefined) {
+    return [
+      '  services: {',
+      `    ${APP_SERVICE}: server(${scriptServer(manager, app.production.start, url, false)}),`,
+      '  },',
+    ].join('\n');
+  }
   const dev = scriptServer(manager, app.dev, url, true);
   const service = app.production === undefined
     ? [
@@ -68,7 +75,13 @@ function indentTail(text: string, prefix: string): string {
 }
 
 function targetsConfig(engines: NonEmpty<EnginePreset>, app: ScaffoldApp | undefined): string {
-  const target = (preset: EnginePreset): string => (preset.id === 'web' && app !== undefined ? APP_TARGET : preset.target);
+  const target = (preset: EnginePreset): string => {
+    if (preset.id !== 'web' || app === undefined) return preset.target;
+    if (app.app.manualDevUrl === undefined) return APP_TARGET;
+    return `{
+  engine: web({ app: ci ? { service: '${APP_SERVICE}' } : { url: process.env.APP_URL ?? '${app.app.manualDevUrl}' } }),
+}`;
+  };
   const [engine, ...others] = engines;
   const settings = [...new Set(engines.flatMap((preset) => preset.settings))];
   if (others.length === 0) {

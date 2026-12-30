@@ -23,27 +23,29 @@ export const nextjs: Framework = {
       return { kind: 'unsupported', framework: NAME, docs: DOCS, reason: `package.json has no ${DEV_SCRIPT} script` };
     }
     const https = httpsCommand(dev);
-    if (https !== undefined) {
+    const manualDevUrl = https === undefined ? undefined : `https://localhost:${fixedPort(portSetting(https) ?? '') ?? DEFAULT_PORT}`;
+    const port = scriptPort(dev);
+    const start = scripts[START_SCRIPT];
+    const production = port !== undefined && scripts[BUILD_SCRIPT] !== undefined && start !== undefined && scriptPort(start) === port;
+    if (manualDevUrl !== undefined && !production) {
       return {
         kind: 'unsupported',
         framework: NAME,
         docs: DOCS,
         reason: `the ${DEV_SCRIPT} script serves the app over HTTPS`,
-        url: `https://localhost:${fixedPort(portSetting(https) ?? '') ?? DEFAULT_PORT}`,
+        url: manualDevUrl,
       };
     }
-    const port = scriptPort(dev);
     if (port === undefined) {
       return { kind: 'unsupported', framework: NAME, docs: DOCS, reason: `init cannot read a fixed port from the ${DEV_SCRIPT} script` };
     }
-    const start = scripts[START_SCRIPT];
-    const production = scripts[BUILD_SCRIPT] !== undefined && start !== undefined && scriptPort(start) === port;
     return {
       kind: 'app',
       framework: NAME,
       docs: DOCS,
       url: `http://localhost:${port}`,
       dev: DEV_SCRIPT,
+      ...(manualDevUrl === undefined ? {} : { manualDevUrl }),
       ...(production ? { production: { build: BUILD_SCRIPT, start: START_SCRIPT } } : {}),
     };
   },
@@ -69,6 +71,7 @@ function nestedCommands(script: string): string[][] {
       outer += spaced ? ' ' : quoted ?? part;
     }
     const own = words(outer);
+    if (own[0] === 'echo' || own[0] === 'printf') return [];
     const port = own.filter((word) => word.startsWith('PORT='));
     return [...nested.flatMap(nestedCommands).map((inner) => [...inner, ...port]), own];
   });

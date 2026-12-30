@@ -260,7 +260,7 @@ export async function init(root: string, options: InitOptions = {}): Promise<Ini
   if (!javascript && !existsSync(path.join(cwd, 'tsconfig.json'))) {
     clack.log.info('No tsconfig.json; add one for editor completions on e2e.config.ts and tests/');
   }
-  const { outro, ready } = nextSteps({ options, install, manager, engines, model, observability, app, example, manifest, existingConfig, needsAppUrl: scaffold?.needsAppUrl === true, devUrl });
+  const { outro, ready } = nextSteps({ options, install, manager, engines, model, observability, app, example, manifest, existingConfig, needsAppUrl: scaffold?.needsAppUrl === true || devUrl !== undefined, devUrl });
   clack.outro(outro);
   if (!ready && process.stdout.isTTY === true && !isCiMode(process.env)) process.stdout.write(initStarStrip(process.stdout.columns));
   return done('scaffolded', 0, ready);
@@ -494,7 +494,8 @@ function planProjectFiles(
     ...(plannedFixture === undefined ? [] : [plannedFixture]),
     ...newTests.map((test) => ({ ...test, existing: false })),
   ];
-  const devUrl = framework?.kind === 'unsupported' ? framework.url : undefined;
+  const localUrl = isCiMode(process.env) ? undefined : app?.manualDevUrl;
+  const devUrl = framework?.kind === 'unsupported' ? framework.url : localUrl;
   return { files, manifest, app, devUrl, scaffold, existingConfigText };
 }
 
@@ -594,7 +595,7 @@ function nextSteps(input: {
   if (options.continueWith !== undefined) {
     const command = options.continueWith.map(shellArgument).join(' ');
     if (setup.length === 0 && appSteps.length === 0 && (devUrl === undefined || process.env['APP_URL'] !== undefined)) {
-      if (app !== undefined) return { outro: `Starting ${command} on ${app.url}`, ready: true };
+      if (app !== undefined && devUrl === undefined) return { outro: `Starting ${command} on ${app.url}`, ready: true };
       const target = needsAppUrl ? ` on ${process.env['APP_URL'] ?? 'http://localhost:3000'} (set APP_URL for another URL)` : '';
       return { outro: `Starting ${command}${target}`, ready: true };
     }
@@ -777,6 +778,9 @@ async function writePipeline(input: {
 }
 
 function describeApp(app: FrameworkApp, manager: PackageManager): string {
+  if (app.manualDevUrl !== undefined && app.production !== undefined) {
+    return `Found ${app.framework}: start the HTTPS dev server yourself and set APP_URL to its URL. CI runs ${runScriptCommand(manager, app.production.start)} after ${runScriptCommand(manager, app.production.build)}`;
+  }
   const production = app.production === undefined
     ? ''
     : `, and ${runScriptCommand(manager, app.production.start)} in CI after ${runScriptCommand(manager, app.production.build)}`;

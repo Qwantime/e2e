@@ -2,4 +2,4 @@
 'e2e': patch
 ---
 
-Fix `e2e init` writing an `http://` target for a Next.js app whose `dev` script runs `next dev --experimental-https`. `init` now keeps the `APP_URL` target, as it does for a Vite app, and prints the `https://` URL to set.
+For Next.js apps using `next dev --experimental-https`, `e2e init` now suggests an HTTPS `APP_URL` for local runs and keeps the production service in CI when the build and start scripts match.

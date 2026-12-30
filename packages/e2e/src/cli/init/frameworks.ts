@@ -18,6 +18,7 @@ export interface FrameworkApp {
   readonly docs: string;
   readonly url: string;
   readonly dev: string;
+  readonly manualDevUrl?: string;
   readonly production?: ProductionScripts;
 }
 

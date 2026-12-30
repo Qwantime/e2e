@@ -39,6 +39,7 @@ describe('detectFramework', () => {
     ['concurrently -n "web,api" "next dev -p 4600" "node scripts/next-api.js --experimental-https"', 4600],
     ['next dev -p 4700 --experimental-https-key ./key.pem --experimental-https-cert ./cert.pem', 4700],
     ['echo "Use next dev --experimental-https for HTTPS" && next dev', 3000],
+    ['echo Use next dev --experimental-https for HTTPS && next dev', 3000],
     ['HELP="Use next dev --experimental-https" sh -c "next dev -p 4800"', 4800],
     ['next dev', 3000],
     ['turbo run dev', 3000],
