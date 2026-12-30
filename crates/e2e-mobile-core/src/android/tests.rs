@@ -39,7 +39,7 @@ fn virtual_devices_are_listed_with_the_reason_why_no_other_is() {
 }
 
 fn config(serial: &str) -> DeviceSessionConfig {
-    DeviceSessionConfig { platform: Platform::Android, device_id: serial.into(), backend: None, coordinates: None, adb_host: None, adb_port: None }
+    DeviceSessionConfig { platform: Platform::Android, device_id: serial.into(), backend: None, coordinates: None }
 }
 
 #[test]
@@ -79,13 +79,29 @@ fn device(
     service: impl Fn(&str, &mut TcpStream) -> bool + Send + Sync + 'static,
     serve: impl Fn(u8, &[u8]) -> Vec<u8> + Send + Sync + 'static,
 ) -> (FakeAdb, AndroidSession) {
+    served(serial, service, move |operation, arguments| Ok(serve(operation, arguments)))
+}
+
+/// The same with a server that answers, or refuses with a status.
+fn served(
+    serial: &str,
+    service: impl Fn(&str, &mut TcpStream) -> bool + Send + Sync + 'static,
+    serve: impl Fn(u8, &[u8]) -> Result<Vec<u8>, u8> + Send + Sync + 'static,
+) -> (FakeAdb, AndroidSession) {
     let adb = FakeAdb::new(move |asked, stream| {
         if asked.contains("app_process") {
             server::host_until_closed(stream);
         } else if asked.starts_with("localabstract:") {
             while let Some((id, operation, arguments)) = server::request(stream) {
-                let answer = if operation == Operation::Hello as u8 { server::hello() } else { serve(operation, &arguments) };
-                server::answer(stream, id, 0, false, &answer);
+                let answer = if operation == Operation::Hello as u8 { Ok(server::hello()) } else { serve(operation, &arguments) };
+                let (status, mut answer) = answer.map_or_else(|refused| (refused, Vec::new()), |answer| (0, answer));
+                if status == 0 && operation == Operation::LockState as u8 && answer.is_empty() {
+                    answer = vec![0, 1, 0];
+                }
+                if status == 0 && operation == Operation::HasCrashed as u8 && answer.is_empty() {
+                    answer = vec![0];
+                }
+                server::answer(stream, id, status, false, &answer);
             }
         } else if service(asked, stream) {
         } else if asked == "sync:" {
@@ -119,19 +135,27 @@ fn screen(density: i32, buttons: &[(&str, [i32; 4])]) -> Vec<u8> {
     window_of(density, &buttons)
 }
 
-/// The same with the bits and the class of each element.
+/// The same with the bits and the class of each element. All are visible and enabled, and those bits turn it off.
 fn window_of(density: i32, elements: &[(u32, &str, &str, [i32; 4])]) -> Vec<u8> {
+    window_under(None, density, elements)
+}
+
+/// The same with a keyboard over it, which takes the touches in its box.
+fn window_under(keyboard: Option<[i32; 4]>, density: i32, elements: &[(u32, &str, &str, [i32; 4])]) -> Vec<u8> {
     use protocol::bits;
     let ints = |wire: Wire, values: [i32; 4]| values.into_iter().fold(wire, Wire::int);
     let null = 0xffff;
     let whole = [0, 0, 1080, 2400];
-    let mut wire = ints(Wire::default(), [1080, 2400, density, 0]).int(1000).int(-1).byte(0).short(1);
+    let mut wire = ints(Wire::default(), [1080, 2400, density, 0]).int(1000).int(-1).byte(0).short(1 + u16::from(keyboard.is_some()));
     wire = ints(ints(wire.int(1).byte(1).byte(1).int(1), whole), whole).text("App").byte(1);
-    let node = |wire: Wire, bits: u32, view: u16, bounds| ints(wire.int((bits | bits::VISIBLE | bits::ENABLED) as i32).int(view.into()), bounds).short(view);
+    let node = |wire: Wire, bits: u32, view: u16, bounds| ints(wire.int((bits ^ (bits::VISIBLE | bits::ENABLED)) as i32).int(view.into()), bounds).short(view);
     wire = node(wire, 0, 0, whole).text("android.view.View").text("dev.app").short(null).short(null).short(null).short(null).short(elements.len() as u16);
     for (view, (bits, class, text, bounds)) in (1..).zip(elements) {
         wire = node(wire, *bits, view, *bounds).text(class).text("dev.app");
         wire = wire.short(null).text(text).short(null).short(null).short(0);
+    }
+    if let Some(keys) = keyboard {
+        wire = ints(ints(wire.int(2).byte(2).byte(0).int(2), whole), keys).text("Keys").byte(0);
     }
     wire.0
 }
@@ -161,30 +185,137 @@ fn front(package: &str, pid: i32, home: bool) -> Vec<u8> {
 }
 
 /// A phone on which every app starts, and which then has `shown` in front.
-fn shows_after_a_start(shown: impl Fn(usize) -> Vec<u8> + Send + Sync + 'static) -> (FakeAdb, AndroidSession) {
+fn shows_after_a_start(locked: bool, shown: impl Fn(usize) -> Vec<u8> + Send + Sync + 'static) -> (FakeAdb, AndroidSession) {
     let looks = AtomicUsize::new(0);
     let service = |asked: &str, stream: &mut TcpStream| {
-        let start = words(asked).is_some_and(|command| command.starts_with("package resolve-activity"));
-        start && stream.write_all(b"dev.app/.Main").is_ok()
+        let answer: &[u8] = match words(asked) {
+            Some(command) if command.starts_with("package resolve-activity") => b"dev.app/.Main",
+            Some(command) if command.starts_with("package path") => b"package:/data/app/dev.app/base.apk",
+            _ => return false,
+        };
+        stream.write_all(answer).is_ok()
     };
-    phone(service, move |operation, _| if operation == Operation::Foreground as u8 { shown(looks.fetch_add(1, Ordering::SeqCst)) } else { Vec::new() })
+    phone(service, move |operation, _| match operation {
+        value if value == Operation::Foreground as u8 => shown(looks.fetch_add(1, Ordering::SeqCst)),
+        value if value == Operation::LockState as u8 => vec![locked.into(), 1, 0],
+        _ => Vec::new(),
+    })
 }
 
 #[test]
 fn an_app_is_open_once_it_is_in_front_or_under_a_prompt() {
-    let (_adb, mut session) = shows_after_a_start(|look| if look < 2 { front("dev.launcher", 5, true) } else { front("dev.app", 7, false) });
+    let (_adb, mut session) = shows_after_a_start(false, |look| if look < 2 { front("dev.launcher", 5, true) } else { front("dev.app", 7, false) });
     let opened = session.open_app(&relaunch(), &call(5000)).unwrap();
     assert_eq!((opened.bundle_id.as_str(), opened.pid), ("dev.app", Some(7)));
 
-    let (_adb, mut session) = shows_after_a_start(|_| front("com.google.android.permissioncontroller", 9, false));
+    let (_adb, mut session) = shows_after_a_start(false, |_| front("com.google.android.permissioncontroller", 9, false));
     let opened = session.open_app(&relaunch(), &call(5000)).unwrap();
     assert_eq!((opened.bundle_id.as_str(), opened.pid), ("dev.app", None));
 
-    let (_adb, mut session) = shows_after_a_start(|_| front("dev.launcher", 5, true));
+    let (_adb, mut session) = shows_after_a_start(false, |_| front("dev.launcher", 5, true));
     let failure = session.open_app(&relaunch(), &call(60_000)).unwrap_err();
     assert_eq!((failure.code, failure.delivered), (DriverErrorCode::AppNotOpen, true));
     assert!(failure.message.contains("dev.launcher"), "{}", failure.message);
     assert_eq!(session.foreground_app(&call(5000)).unwrap(), None, "no app was opened");
+}
+
+#[test]
+fn a_locked_screen_refuses_an_app_relaunch_before_stopping_the_app() {
+    let (adb, mut session) = shows_after_a_start(true, |_| front("dev.app", 7, false));
+    let failure = session.open_app(&relaunch(), &call(5000)).unwrap_err();
+    assert_eq!((failure.code, failure.delivered), (DriverErrorCode::AppNotOpen, false));
+    assert!(failure.hint.is_some_and(|hint| hint.contains("unlock")));
+    assert!(commands(&adb).iter().all(|command| !command.starts_with("activity force-stop ") && !command.starts_with("activity start-activity ")));
+}
+
+#[test]
+fn an_app_at_its_crash_dialog_is_left_for_a_relaunch_with_the_options_it_starts_with() {
+    let bring_forward = AppOpenParams { relaunch: false, ..relaunch() };
+    for (crashed, opens) in [(Ok(vec![1]), false), (Ok(vec![0]), true), (Err(1), true)] {
+        let service = |asked: &str, stream: &mut TcpStream| {
+            words(asked).is_some_and(|command| command.starts_with("package resolve-activity")) && stream.write_all(b"dev.app/.Main").is_ok()
+        };
+        let (adb, mut session) = served("R58M123", service, move |operation, _| match operation {
+            value if value == Operation::Foreground as u8 => Ok(front("dev.app", 7, false)),
+            value if value == Operation::HasCrashed as u8 => crashed.clone(),
+            _ => Ok(Vec::new()),
+        });
+        let failure = session.open_app(&bring_forward, &call(5000)).err().map(|failure| (failure.code, failure.delivered));
+        assert_eq!(failure, (!opens).then_some((DriverErrorCode::AppCrashed, false)));
+        let changes = |command: &&String| command.starts_with("activity force-stop ") || command.starts_with("activity start-activity ");
+        assert_eq!(commands(&adb).iter().filter(changes).count(), usize::from(opens));
+    }
+}
+
+#[test]
+fn an_app_that_crashes_as_it_starts_is_not_open_under_its_crash_dialog() {
+    let service = |asked: &str, stream: &mut TcpStream| {
+        words(asked).is_some_and(|command| command.starts_with("package resolve-activity")) && stream.write_all(b"dev.app/.Main").is_ok()
+    };
+    for shown in ["android", "dev.app"] {
+        let (_adb, mut session) = phone(service, move |operation, _| match operation {
+            value if value == Operation::Foreground as u8 => front(shown, 3, false),
+            value if value == Operation::HasCrashed as u8 => vec![1],
+            _ => Vec::new(),
+        });
+        let failure = session.open_app(&relaunch(), &call(5000)).unwrap_err();
+        assert_eq!((failure.code, failure.delivered), (DriverErrorCode::AppNotOpen, true));
+        assert!(failure.message.contains("crashed"), "{}", failure.message);
+    }
+}
+
+/// An app builds its screens from the link it starts with, so the link has to be what starts it, whatever its own arguments name.
+#[test]
+fn a_relaunch_on_a_link_starts_the_app_with_that_link_alone() {
+    let (adb, mut session) = shows_after_a_start(false, |_| front("dev.app", 7, false));
+    let arguments = ["-d", "shop://welcome"].map(String::from).to_vec();
+    session.open_app(&AppOpenParams { url: Some("app://orders/42".into()), arguments, ..relaunch() }, &call(5000)).unwrap();
+    let sent: Vec<_> =
+        commands(&adb).into_iter().filter(|command| command.starts_with("activity force-stop ") || command.starts_with("activity start-activity ")).collect();
+    let link = "-a android.intent.action.VIEW -d app://orders/42";
+    let start = format!("activity start-activity -W {link} -c android.intent.category.BROWSABLE -p dev.app -f 0x10208000 -d shop://welcome {link}");
+    assert_eq!(sent, ["activity force-stop dev.app", &start]);
+}
+
+#[test]
+fn a_link_that_an_app_starts_with_and_does_not_survive_is_a_failure() {
+    let (_adb, mut session) = shows_after_a_start(false, |_| front("dev.launcher", 5, true));
+    let link = AppOpenParams { url: Some("app://orders/42".into()), ..relaunch() };
+    let failure = session.open_app(&link, &call(60_000)).unwrap_err();
+    assert_eq!((failure.code, failure.delivered), (DriverErrorCode::AppNotOpen, true));
+}
+
+/// Android ends an app whose permission is taken away, and the link that comes next starts it again. One that runs may leave
+/// for another app.
+#[test]
+fn a_link_that_starts_an_app_that_was_open_before_waits_for_it() {
+    for (pid, other_opened, opens) in [("", false, false), ("", true, false), ("7", false, true)] {
+        let service = move |asked: &str, stream: &mut TcpStream| {
+            let answer = match words(asked) {
+                Some(command) if command.starts_with("package resolve-activity") => b"dev.app/.Main\ndev.other/.Main".to_vec(),
+                Some(command) if command.starts_with("package path") => b"package:/data/app/dev.app/base.apk".to_vec(),
+                None if asked.contains("pidof 'dev.app'") => [packet(1, pid.as_bytes()), packet(3, &[0])].concat(),
+                _ => return false,
+            };
+            stream.write_all(&answer).is_ok()
+        };
+        let looks = AtomicUsize::new(0);
+        let (_adb, mut session) = phone(service, move |operation, _| match operation {
+            value if value == Operation::Foreground as u8 => match looks.fetch_add(1, Ordering::SeqCst) {
+                0 => front("dev.app", 7, false),
+                1 if other_opened => front("dev.other", 8, false),
+                _ => front("dev.launcher", 5, true),
+            },
+            _ => Vec::new(),
+        });
+        session.open_app(&relaunch(), &call(5000)).unwrap();
+        if other_opened {
+            session.open_app(&AppOpenParams { bundle_id: Some("dev.other".into()), ..relaunch() }, &call(5000)).unwrap();
+        }
+        let link = AppOpenParams { url: Some("app://orders/42".into()), relaunch: false, ..relaunch() };
+        let failure = session.open_app(&link, &call(60_000)).err().map(|failure| failure.code);
+        assert_eq!(failure, (!opens).then_some(DriverErrorCode::AppNotOpen));
+    }
 }
 
 #[test]
@@ -284,7 +415,7 @@ fn silent_screen() -> Vec<u8> {
 
 #[test]
 fn a_screen_no_window_answers_for_is_a_failure_to_retry_and_an_empty_one_is_not() {
-    let params = SnapshotParams { interactive_only: true, max_depth: None, max_children: None };
+    let params = SnapshotParams { interactive_only: true, for_screenshot: None };
     let (_adb, mut session) = phone(|_, _| false, |operation, _| if operation == Operation::Tree as u8 { silent_screen() } else { Vec::new() });
     let failure = session.snapshot(&params, &call(5000)).unwrap_err();
     assert_eq!((failure.code, failure.delivered, failure.retryable), (DriverErrorCode::EngineFailure, false, true));
@@ -297,6 +428,28 @@ fn a_screen_no_window_answers_for_is_a_failure_to_retry_and_an_empty_one_is_not(
     let (_adb, mut session) = phone(|_, _| false, app);
     let empty = session.snapshot(&params, &call(5000)).unwrap();
     assert!(empty.nodes.is_empty() && !empty.truncated);
+}
+
+#[test]
+fn a_read_that_a_change_of_the_screen_tore_is_done_again_and_a_gap_that_stays_is_told() {
+    let params = SnapshotParams { interactive_only: false, for_screenshot: None };
+    for (torn, expected) in [(1, (false, 2)), (usize::MAX, (true, 2))] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let asked = reads.clone();
+        let (_adb, mut session) = phone(
+            |_, _| false,
+            move |operation, _| match operation {
+                _ if operation == Operation::Tree as u8 => {
+                    let bits = if asked.fetch_add(1, Ordering::SeqCst) < torn { protocol::bits::PARTIAL } else { 0 };
+                    window_of(420, &[(bits, "android.widget.FrameLayout", "Row", [0, 0, 1080, 200])])
+                }
+                _ if operation == Operation::App as u8 => Wire::default().text("dev.app").text("App").text("1").byte(0).0,
+                _ => Vec::new(),
+            },
+        );
+        let read = session.snapshot(&params, &call(5000)).unwrap();
+        assert_eq!((read.truncated, reads.load(Ordering::SeqCst)), expected);
+    }
 }
 
 /// The opcode and the body of every request the device server got.
@@ -343,7 +496,8 @@ fn a_secret_is_bound_to_its_field_and_never_goes_out_key_by_key_unchecked() {
         // What a plain field holds is read, and what a secret's does is not.
         let is_entry = |operation: u8| operation != Operation::Focus as u8 && (sensitive || operation != Operation::Tree as u8);
         let texts: Vec<_> = sent.iter().filter(|(operation, _)| is_entry(*operation)).cloned().collect();
-        let keys = "hunter2".chars().map(|key| (Operation::Type as u8, flagged(flag, &key.to_string())));
+        let goal = if sensitive { KeyGoal::SecretField } else { KeyGoal::FilledApp };
+        let keys = "hunter2".chars().map(|key| (Operation::Type as u8, [&(goal as i32).to_be_bytes(), key.to_string().as_bytes()].concat()));
         let set = |text| (Operation::SetText as u8, flagged(flag, text));
         assert_eq!(texts, [set("hunter2"), set("")].into_iter().chain(keys).collect::<Vec<_>>());
     }
@@ -358,6 +512,9 @@ fn a_secret_is_bound_to_its_field_and_never_goes_out_key_by_key_unchecked() {
     let (sent, _adb, mut session) = fills(refuses);
     session.fill(&fill(false, None), &call(5000)).unwrap();
     assert_eq!(operations(&sent).last(), Some(&(Operation::Type as u8)), "a text that is no secret is typed");
+    let goal = (KeyGoal::FilledApp as i32).to_be_bytes();
+    let keys = sent.lock().unwrap().iter().filter(|(operation, _)| *operation == Operation::Key as u8).map(|(_, keys)| keys[8..] == goal).collect::<Vec<_>>();
+    assert_eq!(keys, [true, true], "the keys that empty the field stay in its app");
 
     let (sent, _adb, mut session) = fills(|_| 0);
     let failure = session.type_text(&TypeParams { text: "hunter2".into(), sensitive: true, key_delay_ms: None }, &call(5000)).unwrap_err();
@@ -365,10 +522,195 @@ fn a_secret_is_bound_to_its_field_and_never_goes_out_key_by_key_unchecked() {
     assert!(operations(&sent).is_empty(), "no field was named for it");
 }
 
+#[test]
+fn a_text_and_backspace_go_only_where_a_field_or_its_keyboard_takes_them() {
+    let text = TypeParams { text: "hello".into(), sensitive: false, key_delay_ms: None };
+    for (focused, keyboard, takes_keys) in [(false, false, false), (true, false, true), (false, true, true)] {
+        let typed = Arc::new(AtomicUsize::new(0));
+        let types = typed.clone();
+        let (_adb, mut session) = phone(
+            |_, _| false,
+            move |operation, _| match operation {
+                _ if operation == Operation::Keyboard as u8 => Wire::default().byte(keyboard.into()).0,
+                _ if operation == Operation::Tree as u8 => {
+                    if focused {
+                        form(0, "")
+                    } else {
+                        screen(420, &[])
+                    }
+                }
+                _ if [Operation::Type as u8, Operation::Key as u8].contains(&operation) => {
+                    types.fetch_add(1, Ordering::SeqCst);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
+        );
+        let refused = (!takes_keys).then_some((DriverErrorCode::ElementNotActionable, false));
+        let failure = |outcome: Outcome<()>| outcome.err().map(|failure| (failure.code, failure.delivered));
+        assert_eq!(failure(session.type_text(&text, &call(5000))), refused, "focused {focused}, keyboard {keyboard}");
+        assert_eq!(failure(session.press_key(&PressKeyParams { key: Key::Backspace }, &call(5000))), refused);
+        assert_eq!(typed.load(Ordering::SeqCst), 2 * usize::from(takes_keys));
+        // A button takes this one, and so may the app.
+        session.press_key(&PressKeyParams { key: Key::Enter }, &call(5000)).unwrap();
+    }
+}
+
 /// A screen with one field in it, which has the focus.
 fn form(bits: u32, text: &str) -> Vec<u8> {
     let shown = protocol::bits::EDITABLE | protocol::bits::FOCUSED | bits;
     window_of(420, &[(shown, "android.widget.EditText", text, [0, 200, 1080, 300])])
+}
+
+/// The device decides, since the focus may have moved on after the tree was read. Without it, only a tap says where a text goes.
+#[test]
+fn a_field_under_the_keyboard_takes_a_text_only_where_the_device_finds_the_focus_in_it() {
+    use protocol::bits::{ENABLED, FOCUSED, PASSWORD, VISIBLE};
+    // Android calls a field that is all under the keyboard invisible.
+    let field = |bits| (protocol::bits::EDITABLE | PASSWORD | bits, "android.widget.EditText", "", [0, 1000, 1080, 1100]);
+    // What is on the screen, whether the device finds the focus in the field, and what goes to the device then.
+    let bound = [Operation::Bind as u8, Operation::SetText as u8];
+    let cases = [
+        (vec![field(FOCUSED)], true, &bound[..]),
+        (vec![field(FOCUSED | VISIBLE)], true, &bound[..]),
+        (vec![field(FOCUSED | VISIBLE)], false, &bound[..1]),
+        (vec![field(FOCUSED | ENABLED)], true, &[]),
+        (vec![field(0)], true, &[]),
+        (vec![field(0), field(FOCUSED)], true, &[]),
+    ];
+    for (fields, has_focus, expected) in cases {
+        let shown = window_under(Some([0, 900, 1080, 2400]), 420, &fields);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let (_adb, mut session) = served(
+            "R58M123",
+            |_, _| false,
+            move |operation, arguments| {
+                let answer = if operation == Operation::Tree as u8 { shown.clone() } else { Vec::new() };
+                if [Operation::Touch, Operation::Focus, Operation::Bind, Operation::SetText].map(|sent| sent as u8).contains(&operation) {
+                    log.lock().unwrap().push((operation, arguments.to_vec()));
+                }
+                // `Refusal.NO_FIELD`
+                if operation == Operation::Bind as u8 && !has_focus { Err(3) } else { Ok(answer) }
+            },
+        );
+        let tree = session.agent.tree(false, &call(5000)).unwrap();
+        let node = tree::shown_nodes(&tree, &session.geometry).into_iter().nth(1).unwrap();
+        let target = NodeTarget {
+            role: node.role,
+            identifier: node.identifier,
+            label: node.label,
+            rect: node.rect,
+            parent: None,
+            secure: node.secure,
+            bundle_id: None,
+            content: None,
+        };
+        let fill = FillParams { point: node.rect.center(), target: Some(target), text: "hunter2".into(), sensitive: true, key_delay_ms: None };
+        let outcome = session.fill(&fill, &call(if expected.len() == 2 { 5000 } else { 1000 }));
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.iter().map(|(operation, _)| *operation).collect::<Vec<_>>(), expected);
+        assert_eq!(outcome.is_ok(), expected.len() == 2);
+        if let Some((_, arguments)) = sent.first() {
+            let named = [1i32.to_be_bytes(), 540f32.to_be_bytes(), 1050f32.to_be_bytes()].concat();
+            assert_eq!(arguments[..], [&named[..], &[1]].concat(), "the view, its center, and that it is a secret");
+        }
+    }
+}
+
+#[test]
+fn a_focused_field_takes_no_text_behind_an_overlay_or_under_another_parent() {
+    use protocol::bits::{CLICKABLE, EDITABLE, FOCUSED};
+    let field = (EDITABLE | FOCUSED, "android.widget.EditText", "", [0, 1000, 1080, 1100]);
+    let overlay = (CLICKABLE, "android.view.View", "Saving", [0, 0, 1080, 2400]);
+    let (covered, sent) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(Vec::new())));
+    let (over, log) = (covered.clone(), sent.clone());
+    let (_adb, mut session) = phone(
+        |_, _| false,
+        move |operation, _| {
+            if operation == Operation::Tree as u8 {
+                let shown = if over.load(Ordering::SeqCst) { &[field, overlay][..] } else { &[field] };
+                return window_under(Some([0, 900, 1080, 2400]), 420, shown);
+            }
+            if [Operation::Touch, Operation::Focus, Operation::Bind, Operation::SetText].map(|sent| sent as u8).contains(&operation) {
+                log.lock().unwrap().push(operation);
+            }
+            Vec::new()
+        },
+    );
+    let tree = session.agent.tree(false, &call(5000)).unwrap();
+    let node = tree::shown_nodes(&tree, &session.geometry).into_iter().nth(1).unwrap();
+    let target = NodeTarget {
+        role: node.role,
+        identifier: node.identifier,
+        label: node.label,
+        rect: node.rect,
+        parent: None,
+        secure: false,
+        bundle_id: None,
+        content: None,
+    };
+    let fill = FillParams { point: node.rect.center(), target: Some(target.clone()), text: "".into(), sensitive: true, key_delay_ms: None };
+    let failure = session.fill(&fill, &call(300)).unwrap_err();
+    assert_eq!(
+        (failure.code, failure.delivered, failure.message.as_str()),
+        (DriverErrorCode::ElementNotActionable, false, "test: something covers the element")
+    );
+    assert!(sent.lock().unwrap().is_empty());
+
+    covered.store(false, Ordering::SeqCst);
+    let elsewhere = NodeTarget { parent: Some(NodeTargetParent { role: "Form".into(), identifier: None, label: None }), ..target };
+    let failure = session.fill(&FillParams { target: Some(elsewhere), ..fill.clone() }, &call(5000)).unwrap_err();
+    assert_eq!((failure.code, failure.delivered), (DriverErrorCode::ElementNotFound, false));
+    assert!(sent.lock().unwrap().is_empty());
+
+    session.fill(&fill, &call(5000)).unwrap();
+    assert_eq!(*sent.lock().unwrap(), [Operation::Bind as u8, Operation::SetText as u8]);
+}
+
+#[test]
+fn a_secret_for_a_password_field_stays_out_of_a_plain_one_in_its_place() {
+    use protocol::bits::{EDITABLE, FOCUSED, PASSWORD};
+    for focused in [FOCUSED, 0] {
+        let (sent, plain) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        let (log, shows) = (sent.clone(), plain.clone());
+        let (_adb, mut session) = phone(
+            |_, _| false,
+            move |operation, arguments| {
+                if operation == Operation::Tree as u8 {
+                    let hides = if shows.load(Ordering::SeqCst) { 0 } else { PASSWORD };
+                    return window_of(420, &[(EDITABLE | focused | hides, "android.widget.EditText", "", [0, 200, 1080, 300])]);
+                }
+                if [Operation::Touch, Operation::Focus, Operation::Bind, Operation::SetText].map(|sent| sent as u8).contains(&operation) {
+                    // The device checks that the field it taps is of the app the element is in.
+                    assert!(operation != Operation::Focus as u8 || arguments[13..] == *b"dev.app");
+                    log.lock().unwrap().push(operation);
+                }
+                if operation == Operation::Settle as u8 { Wire::default().byte(1).int(1).0 } else { Vec::new() }
+            },
+        );
+        let tree = session.agent.tree(false, &call(5000)).unwrap();
+        let node = tree::shown_nodes(&tree, &session.geometry).into_iter().nth(1).unwrap();
+        let target = NodeTarget {
+            role: node.role,
+            identifier: node.identifier,
+            label: node.label,
+            rect: node.rect,
+            parent: None,
+            secure: node.secure,
+            bundle_id: Some("dev.app".into()),
+            content: None,
+        };
+        let fill = FillParams { point: node.rect.center(), target: Some(target), text: "hunter2".into(), sensitive: true, key_delay_ms: None };
+        plain.store(true, Ordering::SeqCst);
+        let failure = session.fill(&fill, &call(5000)).unwrap_err();
+        assert_eq!((failure.code, failure.delivered), (DriverErrorCode::ElementNotFound, false));
+        assert!(sent.lock().unwrap().is_empty());
+        plain.store(false, Ordering::SeqCst);
+        session.fill(&fill, &call(5000)).unwrap();
+        let way = if focused == 0 { Operation::Focus } else { Operation::Bind };
+        assert_eq!(*sent.lock().unwrap(), [way as u8, Operation::SetText as u8]);
+    }
 }
 
 #[test]
@@ -461,10 +803,19 @@ fn a_tap_at_a_covered_element_waits_until_it_is_uncovered() {
             _ => Vec::new(),
         },
     );
-    let tree = session.agent.tree(None, None, false, &call(5000)).unwrap();
-    let nodes = tree::nodes(&tree, &session.geometry);
+    let tree = session.agent.tree(false, &call(5000)).unwrap();
+    let nodes = tree::shown_nodes(&tree, &session.geometry);
     let node = nodes.iter().find(|node| node.label.as_deref() == Some("Submit") || node.value.as_deref() == Some("Submit")).unwrap();
-    let target = NodeTarget { role: node.role.clone(), identifier: node.identifier.clone(), label: node.label.clone(), rect: node.rect };
+    let target = NodeTarget {
+        role: node.role.clone(),
+        identifier: node.identifier.clone(),
+        label: node.label.clone(),
+        rect: node.rect,
+        parent: None,
+        secure: false,
+        bundle_id: None,
+        content: None,
+    };
     let tap = TapParams { point: node.rect.center(), target: Some(target) };
     let failure = session.tap(&tap, &call(200)).unwrap_err();
     assert_eq!((failure.code, failure.delivered), (DriverErrorCode::ElementNotActionable, false));
@@ -480,6 +831,35 @@ fn a_tap_at_a_covered_element_waits_until_it_is_uncovered() {
     assert_eq!((failure.code, failure.delivered), (DriverErrorCode::ElementNotFound, false));
     assert!(patient.remaining() > Duration::from_secs(60), "the engine needs time to look for the element anew");
     assert_eq!(touches.load(Ordering::SeqCst), 1);
+}
+
+/// A header that draws a button twice in the same place, and fades one of them out.
+#[test]
+fn a_tap_goes_to_the_button_that_shows_and_not_to_its_faded_copy() {
+    let at = [700, 150, 950, 240];
+    let follow = move |bits: u32| (protocol::bits::CLICKABLE | bits, "android.widget.Button", "Follow", at);
+    let (_adb, mut session) = phone(
+        |_, _| false,
+        move |operation, _| match operation {
+            _ if operation == Operation::Tree as u8 => window_of(420, &[follow(protocol::bits::VISIBLE), follow(0)]),
+            _ if operation == Operation::Settle as u8 => Wire::default().byte(1).int(1).0,
+            _ => Vec::new(),
+        },
+    );
+    let tree = session.agent.tree(false, &call(5000)).unwrap();
+    let nodes = tree::shown_nodes(&tree, &session.geometry);
+    let [_, button] = nodes.as_slice() else { panic!("{nodes:?}") };
+    let target = NodeTarget {
+        role: button.role.clone(),
+        identifier: None,
+        label: button.label.clone(),
+        rect: button.rect,
+        parent: None,
+        secure: false,
+        bundle_id: None,
+        content: None,
+    };
+    session.tap(&TapParams { point: button.rect.center(), target: Some(target) }, &call(1000)).unwrap();
 }
 
 /// An app that came up goes on drawing frames nobody can tell apart, and so does one that is about to show another screen.
@@ -502,9 +882,18 @@ fn frames_that_look_the_same_hold_a_tap_only_until_the_last_change_showed() {
             _ => Vec::new(),
         },
     );
-    let tree = session.agent.tree(None, None, false, &call(5000)).unwrap();
-    let node = tree::nodes(&tree, &session.geometry).into_iter().find(|node| node.label.as_deref() == Some("Submit")).unwrap();
-    let target = NodeTarget { role: node.role, identifier: node.identifier, label: node.label, rect: node.rect };
+    let tree = session.agent.tree(false, &call(5000)).unwrap();
+    let node = tree::shown_nodes(&tree, &session.geometry).into_iter().find(|node| node.label.as_deref() == Some("Submit")).unwrap();
+    let target = NodeTarget {
+        role: node.role,
+        identifier: node.identifier,
+        label: node.label,
+        rect: node.rect,
+        parent: None,
+        secure: false,
+        bundle_id: None,
+        content: None,
+    };
     let tap = TapParams { point: node.rect.center(), target: Some(target) };
     session.changed_at = Instant::now() - Duration::from_secs(60);
     session.tap(&tap, &call(5000)).unwrap();
@@ -956,7 +1345,8 @@ fn recorder(asked: &str, stream: &mut TcpStream, interrupted: &AtomicBool, last_
     }
     let mut header = [0; 8];
     while stream.read_exact(&mut header).is_ok() {
-        read_exact(stream, u32::from_le_bytes(header[4..].try_into().unwrap()) as usize);
+        let path = read_exact(stream, u32::from_le_bytes(header[4..].try_into().unwrap()) as usize);
+        assert_eq!(String::from_utf8_lossy(&path), "/data/local/tmp/e2e-video-42.mp4", "another machine's recording is not this one's");
         let answer = match &header[..4] {
             b"STAT" => [&b"STAT"[..], &0o100_644u32.to_le_bytes(), &5u32.to_le_bytes(), &[0; 4]].concat(),
             _ => sends(),
@@ -1006,7 +1396,7 @@ fn a_recording_that_android_cut_off_is_a_failure() {
             }
             recorder(asked, stream, &interrupted, &[], || whole.clone())
         };
-        let (_adb, mut session) = phone(ends, |_, _| Vec::new());
+        let (adb, mut session) = phone(ends, |_, _| Vec::new());
         let params = video(&format!("limit-{limit}"), false);
         session.start_video(&params, &call(5000)).unwrap();
         let stopped = session.stop_video(&call(5000));
@@ -1014,6 +1404,7 @@ fn a_recording_that_android_cut_off_is_a_failure() {
         if let Err(failure) = stopped {
             assert!(failure.delivered && failure.message.contains("3 minutes"), "{}", failure.message);
         }
+        assert!(!adb.services().iter().any(|service| service.contains("kill")), "its process id may be another's by now");
         let _ = std::fs::remove_file(&params.path);
     }
 }
@@ -1024,12 +1415,13 @@ fn a_recording_whose_transfer_failed_is_brought_here_by_the_next_stop() {
     let index = [&36u32.to_be_bytes()[..], b"moov", &28u32.to_be_bytes(), b"mvhd", &[0; 12], &1000u32.to_be_bytes(), &2500u32.to_be_bytes()].concat();
     let whole = [&b"DATA"[..], &(index.len() as u32).to_le_bytes(), &index, b"DONE\0\0\0\0"].concat();
     let sends = move || if transfers.fetch_add(1, Ordering::SeqCst) == 0 { Vec::new() } else { whole.clone() };
-    let (_adb, mut session) = phone(move |asked, stream| recorder(asked, stream, &interrupted, &packet(3, &[0]), &sends), |_, _| Vec::new());
+    let (adb, mut session) = phone(move |asked, stream| recorder(asked, stream, &interrupted, &packet(3, &[0]), &sends), |_, _| Vec::new());
     let params = video("transfer", false);
     session.start_video(&params, &call(5000)).unwrap();
     let failure = session.stop_video(&call(5000)).unwrap_err();
     assert_eq!((failure.delivered, failure.retryable), (false, true), "{}", failure.message);
     assert_eq!(session.stop_video(&call(5000)).unwrap().duration_ms, 2500.0);
+    assert!(adb.services().last().unwrap().ends_with("rm -f /data/local/tmp/e2e-video-42.mp4"));
     let _ = std::fs::remove_file(&params.path);
 }
 
@@ -1055,6 +1447,23 @@ fn the_touch_setting_comes_back_although_the_answer_to_its_change_was_lost() {
     drop(session);
     let restored = commands(&adb).into_iter().filter(|command| command == "settings delete system show_touches").count();
     assert_eq!(restored, 2, "the end of the session tries again");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_demo_setting_comes_back_although_the_answer_to_its_change_was_lost() {
+    let service = |asked: &str, stream: &mut TcpStream| match words(asked).as_deref() {
+        Some("settings get global sysui_demo_allowed") => stream.write_all(b"null").is_ok(),
+        Some("settings put global sysui_demo_allowed 1") => {
+            adb::tests::reset(stream);
+            true
+        }
+        _ => false,
+    };
+    let (adb, mut session) = phone(service, |_, _| Vec::new());
+    let params = ScreenshotParams { normalize_status_bar: true };
+    assert!(session.screenshot(&params, &call(5000)).is_err());
+    assert_eq!(commands(&adb).last().unwrap(), "settings delete global sysui_demo_allowed");
 }
 
 /// Android stays with the app for a while after the home key, and the launcher is what is left once the app was closed.

@@ -1,5 +1,5 @@
 // Written by `node scripts/native/build-native.ts mobile-experimental --types` from crates/e2e-mobile-napi. Do not edit.
-import type { AlertAction, AppInstallParams, AppOpenParams, Appearance, BiometricParams, DeviceInfo, DeviceList, DeviceSessionConfig, DoctorReport, DragParams, EnrollBiometricParams, Envelope, FillParams, FoldPose, ForegroundAppInfo, HardwareButton, ImageFormat, InstalledAppInfo, LocaleChange, LocationParams, LongPressParams, MultiTapParams, Orientation, PermissionParams, Platform, Point, PressKeyParams, RawSnapshot, RemoteKey, ScreenshotParams, SessionInfo, SettleParams, SettleResult, SnapshotParams, SwipeParams, TapParams, TypeParams, VideoStartParams, VideoStopResult } from './wire.ts';
+import type { AlertAction, AppInstallParams, AppOpenParams, Appearance, BiometricParams, DeviceInfo, DeviceList, DeviceSessionConfig, DoctorReport, DragParams, EnrollBiometricParams, Envelope, FillParams, FoldPose, ForegroundAppInfo, HardwareButton, InstalledAppInfo, LocaleChange, LocationParams, LongPressParams, MultiTapParams, Orientation, PermissionParams, Platform, Point, PressKeyParams, RawSnapshot, RemoteKey, ScreenshotParams, SessionInfo, SettleParams, SettleResult, SnapshotParams, SwipeParams, TapParams, TypeParams, VideoStartParams, VideoStopResult } from './wire.ts';
 
 /** Answers the system alert that is up. */
 export declare function alert(sessionId: string, action: AlertAction, call: CallOptions): Promise<Envelope<null>>
@@ -10,7 +10,10 @@ export declare function back(sessionId: string, call: CallOptions): Promise<Enve
 /** Answers the biometric prompt that is up. */
 export declare function biometric(sessionId: string, params: BiometricParams, call: CallOptions): Promise<Envelope<null>>
 
-/** Boots a simulator or emulator, and resolves once a session can open on it. A booted one is left as it is. */
+/**
+ * Boots a simulator or emulator, or starts the runner on an iPhone, and resolves once a session can open on it. A booted
+ * one is left as it is.
+ */
 export declare function bootDevice(platform: Platform, deviceId: string, call: CallOptions): Promise<Envelope<DeviceInfo>>
 
 export interface CallOptions {
@@ -107,18 +110,27 @@ export declare function pressRemote(sessionId: string, key: RemoteKey, call: Cal
 /** The text on the clipboard; empty when it holds none. */
 export declare function readClipboard(sessionId: string, call: CallOptions): Promise<Envelope<string>>
 
+/** Ends the hold that `reserveDevice` began on this thread. */
+export declare function releaseDevice(platform: Platform, deviceId: string): Envelope<null>
+
+/**
+ * Holds a device for this process until `releaseDevice`, over every process on this machine and before it is booted.
+ * Fails with `DEVICE_BUSY` when another run or session has it. Sessions of this run open on it as before. `bootedFrom` is
+ * the virtual device this thread holds and booted the emulator from, whose hold moves to the emulator.
+ */
+export declare function reserveDevice(platform: Platform, deviceId: string, bootedFrom: string | null, call: CallOptions): Promise<Envelope<null>>
+
 /** Captures the screen. */
 export declare function screenshot(sessionId: string, params: ScreenshotParams, call: CallOptions): Promise<Envelope<ScreenshotImage>>
 
 export interface ScreenshotImage {
-  /** The encoded file. */
+  /** The PNG file. */
   data: Buffer
   /** Pixels, as `height` is. */
   width: number
   height: number
   /** Pixels per unit of the session. */
   scale: number
-  format: ImageFormat
 }
 
 /** Turns airplane mode on or off. */

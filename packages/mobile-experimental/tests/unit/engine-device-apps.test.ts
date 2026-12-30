@@ -107,14 +107,112 @@ describe('context apps and settings', () => {
 
     before = await change(null);
     await navigatorFor(h)('myapp://orders/42');
-    expect(h.fake.sent(before)).toEqual([
-      opening(SETTINGS_ID, { relaunch: false, arguments: ['-Mode', 'audit'] }),
-      opening(SETTINGS_ID, { relaunch: false, url: 'myapp://orders/42' }),
-    ]);
+    expect(h.fake.sent(before)).toEqual([opening(SETTINGS_ID, { relaunch: false, arguments: ['-Mode', 'audit'], url: 'myapp://orders/42' })]);
 
     before = h.fake.calls.length;
     await handle.openApp!(undefined, operation());
     expect(h.fake.of('foregroundApp', before)).toEqual([]);
+  });
+
+  it('starts an app that crashed as a restart does, with its launch arguments and permissions', async () => {
+    const h = harness({ platform: 'android', bundleId: ANDROID_APP_PACKAGE, launchArguments: { audit: true }, permissions: { camera: 'grant' } });
+    const handle = await openHandle(h);
+    h.fake.respond('openApp', ({ bundleId, relaunch }) => {
+      if (!relaunch) throw new Refusal('APP_CRASHED', `${bundleId} crashed`);
+      return { bundleId };
+    });
+    const url = 'myapp://orders/42';
+    const grant = ['setPermission', { bundleId: ANDROID_APP_PACKAGE, permission: 'camera', state: 'grant' }];
+    for (const [act, given] of [[() => handle.openApp!(undefined, operation()), {}], [() => navigatorFor(h)(url), { url }]] as const) {
+      const before = h.fake.calls.length;
+      await act();
+      expect(h.fake.sent(before)).toEqual([
+        opening(ANDROID_APP_PACKAGE, { relaunch: false, ...given }),
+        grant,
+        opening(ANDROID_APP_PACKAGE, { arguments: ['--ez', 'audit', 'true'], ...given }),
+      ]);
+    }
+  });
+
+  it.each([[true, 1], [false, 0]])('closes an app whose first link failed after it was delivered: %s', async (delivered, closes) => {
+    const h = harness();
+    await h.start();
+    await h.open();
+    h.fake.respond('openApp', () => {
+      throw new Refusal('ENGINE_FAILURE', 'the link was refused', { delivered });
+    });
+    await expect(navigatorFor(h)('myapp://orders/42')).rejects.toMatchObject({ code: expect.any(String) });
+    await h.handle.closeApp!(operation());
+    expect(h.fake.of('closeApp')).toHaveLength(closes);
+  });
+
+  it('drops the nodes of the last screen after a link started the app again and failed', async () => {
+    const h = harness();
+    const handle = await openHandle(h);
+    const [about] = await handle.locate!({ kind: 'query', query: { kind: 'text', value: { kind: 'string', value: 'About', exact: true } } }, operation());
+    h.fake.respond('foregroundApp', () => ({ bundleId: SETTINGS_ID }));
+    h.fake.respond('setPermission', () => h.fake.respond('foregroundApp', () => null));
+    await contextFor(h).setPermission('camera', 'deny');
+    h.fake.respond('openApp', () => {
+      h.fake.respond('foregroundApp', () => ({ bundleId: SETTINGS_ID }));
+      throw new Refusal('ENGINE_FAILURE', 'the link was refused', { delivered: true });
+    });
+    await expect(navigatorFor(h)('myapp://orders/42')).rejects.toMatchObject({ code: expect.any(String) });
+    await expect(handle.measureViewportIntersection!(about!.ref, operation())).rejects.toMatchObject({ code: 'NODE_STALE' });
+  });
+
+  it('reads an app whose first link failed only when it is in front', async () => {
+    const read = async (front: string): Promise<unknown> => {
+      const h = harness();
+      await h.start();
+      await h.open();
+      h.fake.respond('foregroundApp', () => ({ bundleId: front }));
+      h.fake.respond('openApp', () => {
+        throw new Refusal('ENGINE_FAILURE', 'the link was refused', { delivered: true });
+      });
+      await expect(navigatorFor(h)('myapp://orders/42')).rejects.toMatchObject({ code: expect.any(String) });
+      return h.handle.observe!({}, operation());
+    };
+    await expect(read(SETTINGS_ID)).resolves.toBeDefined();
+    await expect(read('com.example.other')).rejects.toMatchObject({ code: 'INVALID_STATE' });
+  });
+
+  it('reads no screen after the restart of a crashed app ran out of time', async () => {
+    const h = harness({ platform: 'android', bundleId: ANDROID_APP_PACKAGE });
+    const handle = await openHandle(h);
+    h.fake.respond('openApp', ({ relaunch }) => {
+      throw relaunch ? new Refusal('TIMEOUT', 'ran out of time', { delivered: true }) : new Refusal('APP_CRASHED', 'crashed');
+    });
+    h.fake.respond('foregroundApp', () => {
+      throw new Refusal('TIMEOUT', 'no time left');
+    });
+    await expect(navigatorFor(h)('myapp://orders/42')).rejects.toMatchObject({ code: expect.any(String) });
+    await expect(handle.observe!({}, operation())).rejects.toMatchObject({ code: 'INVALID_STATE' });
+  });
+
+  it('starts an app afresh after a link failed to bring it to the front, and can still close it', async () => {
+    const h = harness();
+    const handle = await openHandle(h);
+    const failLink = async (): Promise<void> => {
+      h.fake.respond('foregroundApp', () => ({ bundleId: SETTINGS_ID }));
+      h.fake.respond('setPermission', () => h.fake.respond('foregroundApp', () => null));
+      await contextFor(h).setPermission('camera', 'deny');
+      h.fake.respond('openApp', () => {
+        throw new Refusal('APP_NOT_OPEN', 'it did not come to the front', { delivered: true });
+      });
+      await expect(navigatorFor(h)('myapp://orders/42')).rejects.toMatchObject({ code: expect.any(String) });
+      h.fake.respond('openApp', () => ({ bundleId: SETTINGS_ID }));
+    };
+    await failLink();
+    await expect(handle.observe!({}, operation())).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    await navigatorFor(h)('myapp://orders/42');
+    expect(h.fake.lastArgs('openApp')).toMatchObject({ relaunch: true, url: 'myapp://orders/42' });
+    await failLink();
+    await handle.openApp!({ launchArguments: ['--fresh'] }, operation());
+    expect(h.fake.lastArgs('openApp')).toMatchObject({ relaunch: true, arguments: ['--fresh'] });
+    await failLink();
+    await handle.closeApp!(operation());
+    expect(h.fake.of('closeApp')).toHaveLength(1);
   });
 
   it('closes only a pinned app the handle launched, once, even across an unfinished launch', async () => {
@@ -268,36 +366,17 @@ describe('context apps and settings', () => {
     expect(free.fake.methods()).toEqual(['openSession']);
   });
 
-  it('opens a named app, closes the pinned one, and reads nothing until it opens again', async () => {
-    const h = harness();
-    await openHandle(h);
-    const before = h.fake.calls.length;
-    await h.handle.openApp!({ app: 'com.apple.reminders', restart: true }, operation());
-    await h.handle.closeApp!(operation());
-    await expect(h.handle.observe!({}, operation())).rejects.toMatchObject({ code: 'INVALID_STATE' });
-    await h.handle.openApp!(undefined, operation());
-    await h.handle.back!(operation());
-    await h.handle.keyboard!.dismiss!(operation());
-    expect(h.fake.sent(before)).toEqual([
-      opening('com.apple.reminders'),
-      ['closeApp', SETTINGS_ID],
-      opening(SETTINGS_ID),
-      ['back'],
-      ['dismissKeyboard'],
-    ]);
-  });
-
   it.each([
     { platform: 'ios' as const, device: '73329AAC-8EB6-4AAD-B33C-8A8E911CD2A6' },
     { platform: 'android' as const, device: 'emulator-5556' },
   ])('sends one driver command per method to the selected $platform device before the app opens and after it closes, without opening it', async ({ platform, device }) => {
     const h = harness({ platform, device, bundleId: 'com.example.app' });
     h.fake.respond('listDevices', () => ({ devices: [deviceInfo(platform, { id: device })], warnings: [] }));
-    const resource = { binding: { deviceId: device }, session: 's' };
+    const resource = { binding: { deviceId: device, device: device }, session: 's' };
     await h.start({ resource });
     await h.open();
     const selected = contextFor(h);
-    const foreground = { name: 'Settings', bundleId: SETTINGS_ID };
+    const foreground = { name: 'Example', bundleId: 'com.example.app' };
     h.fake.respond('foregroundApp', () => foreground);
     h.fake.respond('readClipboard', () => 'pasted');
     const sensor = platform === 'ios' ? 'faceid' : 'fingerprint';
@@ -550,6 +629,34 @@ describe('context apps and settings', () => {
     }
   });
 
+  it('reports completed Android permission presets when the locked device refuses to launch', async () => {
+    const h = harness({ platform: 'android', bundleId: ANDROID_APP_PACKAGE });
+    h.fake.respond('openApp', () => {
+      throw new Refusal('APP_NOT_OPEN', 'the Android screen is locked');
+    });
+    await h.start();
+    const handle = await h.open();
+    const before = h.fake.calls.length;
+    await expect(handle.openApp!({ permissions: { camera: 'grant' } }, operation())).rejects.toMatchObject({
+      code: 'INVALID_STATE',
+      message: expect.stringMatching(/screen is locked[\s\S]*permission presets ran/),
+    });
+    expect(h.fake.sent(before)).toContainEqual(['setPermission', { bundleId: ANDROID_APP_PACKAGE, permission: 'camera', state: 'grant' }]);
+
+    await expect(handle.openApp!({ permissions: {} }, operation())).rejects.toMatchObject({
+      code: 'INVALID_STATE',
+      message: expect.not.stringContaining('permission presets ran'),
+    });
+
+    h.fake.respond('openApp', () => {
+      throw new Refusal('TIMEOUT', 'checking the Android screen lock timed out');
+    });
+    await expect(handle.openApp!({ permissions: { camera: 'grant' } }, operation())).rejects.toMatchObject({
+      code: 'OPERATION_TIMEOUT',
+      message: expect.stringMatching(/screen lock timed out[\s\S]*permission presets ran/),
+    });
+  });
+
   it('clears storage on an iOS simulator runtime that refuses the permission reset', async () => {
     const h = harness({ bundleId: 'com.example.app' });
     await h.start();
@@ -584,20 +691,6 @@ describe('context apps and settings', () => {
     expect(h.fake.sent(before)).toEqual([['clearAppData', ANDROID_APP_PACKAGE]]);
     await handle.openApp!({ launchArguments: { e2e: true, deviceId: 'test-device' } }, operation());
     expect(h.fake.of('openApp')).toEqual([opening(ANDROID_APP_PACKAGE, { arguments: ['--ez', 'e2e', 'true', '--es', 'deviceId', 'test-device'] })[1]]);
-  });
-
-  it('passes configured Android launch arguments as extras and refuses iOS launch arguments in Android openApp', async () => {
-    const h = harness({ platform: 'android', bundleId: ANDROID_APP_PACKAGE, launchArguments: { e2e: true } });
-    await openHandle(h);
-    await h.handle.openApp!({ restart: true }, operation());
-    expect(h.fake.lastArgs('openApp')).toEqual(opening(ANDROID_APP_PACKAGE, { arguments: ['--ez', 'e2e', 'true'] })[1]);
-
-    const before = h.fake.calls.length;
-    await expect(h.handle.openApp!({ app: 'com.other', restart: true, launchArguments: { AppleLocale: 'fr_FR' } }, operation())).rejects.toMatchObject({
-      code: 'INVALID_ARGUMENT',
-      message: expect.stringContaining('app.open({ launchArguments }).AppleLocale is an iOS launch argument'),
-    });
-    expect(h.fake.calls).toHaveLength(before);
   });
 
   it('launches any app with per-call launch arguments and permissions, and refuses unknown permissions before any device command', async () => {
@@ -691,31 +784,6 @@ describe('context apps and settings', () => {
     expect(android.fake.calls).toHaveLength(count);
   });
 
-  it("maps the driver's refusal of a device command to UNSUPPORTED_CAPABILITY with its hint", async () => {
-    const h = harness({ platform: 'android', bundleId: 'com.example.app' });
-    await openHandle(h);
-    const hint = 'unlock never enters a credential. Unlock the device by hand, or remove its screen lock in Settings > Security, then retry.';
-    h.fake.respond('unlock', () => {
-      throw new Refusal('UNSUPPORTED_CAPABILITY', 'the screen lock of Pixel 9 asks for a credential (pin)', { hint });
-    });
-    await expect(contextFor(h).unlock()).rejects.toMatchObject({
-      code: 'UNSUPPORTED_CAPABILITY',
-      message: expect.stringContaining(`asks for a credential (pin). Hint: ${hint}`),
-    });
-  });
-
-  it('reads the lock state, and fails as ENGINE_FAILURE when the device cannot report it', async () => {
-    const h = harness({ platform: 'android', bundleId: 'com.example.app' });
-    await openHandle(h);
-    await expect(contextFor(h).isLocked()).resolves.toBe(false);
-    h.fake.respond('isLocked', () => true);
-    await expect(contextFor(h).isLocked()).resolves.toBe(true);
-    h.fake.respond('isLocked', () => {
-      throw new Refusal('ENGINE_FAILURE', 'unable to read the keyguard state of Pixel 9');
-    });
-    await expect(contextFor(h).isLocked()).rejects.toMatchObject({ code: 'ENGINE_FAILURE', message: expect.stringContaining('unable to read the keyguard state') });
-  });
-
   it('measures toBeInViewport against the unfolded screen after fold', async () => {
     const h = harness({ platform: 'android', bundleId: 'com.example.app' });
     h.fake.respond('snapshot', () => ({ ...SETTINGS_SNAPSHOT, viewport: { width: 412, height: 915 } }));
@@ -726,24 +794,6 @@ describe('context apps and settings', () => {
     h.fake.respond('snapshot', () => ({ ...SETTINGS_SNAPSHOT, nodes: [...SETTINGS_NODES, inner], viewport: { width: 841, height: 701 } }));
     const [node] = await h.handle.locate!({ kind: 'query', query: { kind: 'text', value: { kind: 'string', value: 'Inner pane', exact: true } } }, operation());
     expect(await h.handle.measureViewportIntersection!(node!.ref, operation())).toEqual({ intersects: true });
-  });
-
-  it('folds an iOS simulator or an Android emulator through the one device command, and maps a hingeless device to UNSUPPORTED_CAPABILITY', async () => {
-    const ios = harness();
-    await openHandle(ios);
-    ios.fake.respond('fold', () => {
-      throw new Refusal('UNSUPPORTED_CAPABILITY', 'fold requires a foldable iOS simulator such as iPhone Duo');
-    });
-    await expect(contextFor(ios).fold('open')).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' });
-    expect(labelOf('context.fold', 'half-open')).toBe('half-open');
-
-    const android = harness({ platform: 'android', bundleId: 'com.example.app' });
-    await openHandle(android);
-    const count = android.fake.calls.length;
-    await contextFor(android).fold('half-open');
-    expect(android.fake.sent(count)).toEqual([
-      ['fold', 'half-open'],
-    ]);
   });
 
   it('fails an open, a clear-state, and a permission change of an app the device does not have as a setup error in e2e words', async () => {

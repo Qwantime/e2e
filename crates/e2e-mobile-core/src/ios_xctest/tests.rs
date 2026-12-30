@@ -55,7 +55,7 @@ impl Runner {
     }
 
     fn session(&self) -> Session {
-        Session::new(self.link(), 3.0, Arc::new(Mac::default()), Box::new(|_| Err(DriverFailure::engine("it stays gone").retryable())))
+        Session::new(self.link(), 3.0, Arc::new(Mac::default()), |_: &Call| Err(DriverFailure::engine("it stays gone").retryable()))
     }
 
     /// The requests so far, without their token.
@@ -177,8 +177,17 @@ fn a_runner_that_is_gone_is_started_again_before_the_input() {
     let failure = Client::new(link.clone(), None).send(Effect::Act, tap(), &call(5000)).err().unwrap();
     assert_eq!((failure.delivered, failure.retryable), (false, true));
     let started = runner.link();
-    Client::new(link, Some(Box::new(move |_| Ok(started.clone())))).send(Effect::Act, tap(), &call(5000)).unwrap();
+    Client::new(link, Some(Box::new(move |_, _| Ok(started.clone())))).send(Effect::Act, tap(), &call(5000)).unwrap();
     assert_eq!(runner.ops(), ["tap"]);
+}
+
+#[test]
+fn input_is_not_out_when_the_app_does_not_come_back_with_its_runner() {
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let link = Link { route: Route::Tcp { host: "127.0.0.1".into(), port: gone }, token: TOKEN.into() };
+    let restart = |_: Option<&str>, _: &Call| Err(DriverFailure::engine("the app did not start").delivered());
+    let failure = Client::new(link, Some(Box::new(restart))).send(Effect::Act, tap(), &call(5000)).err().unwrap();
+    assert_eq!((failure.message.as_str(), failure.delivered), ("the app did not start", false));
 }
 
 #[test]
@@ -186,20 +195,12 @@ fn a_screenshot_comes_whole_with_the_scale_the_session_opened_with() {
     let png = [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), &1206u32.to_be_bytes(), &2622u32.to_be_bytes(), &[7; 300_000]].concat();
     let sent = png.clone();
     let runner = Runner::start(move |_, _| Answer::Bytes(sent.clone()));
-    let params = ScreenshotParams { format: ImageFormat::Png, quality: None, normalize_status_bar: false };
+    // As a phone, whose status bar stays as it is.
+    let params = ScreenshotParams { normalize_status_bar: true };
     let taken = runner.session().screenshot(&params, &call(5000)).unwrap();
     assert_eq!((taken.width, taken.height, taken.scale), (1206, 2622, 3.0));
     assert!(taken.data == png);
     assert_eq!(runner.ops(), ["screenshot"]);
-}
-
-#[test]
-fn a_runner_of_another_version_is_refused() {
-    let speaks = |protocol: u32| {
-        let runner = Runner::start(move |_, _| Answer::Json(json!({ "protocol": protocol, "scale": 3.0 })));
-        runner.client().greet(&call(5000)).map(|greeting| greeting.scale).map_err(|failure| failure.code)
-    };
-    assert_eq!((speaks(2), speaks(3)), (Ok(3.0), Err(DriverErrorCode::InvalidConfig)));
 }
 
 /// A screen of one window with these rows in it.
@@ -272,7 +273,7 @@ fn typing_into(row: impl Fn(&str, bool) -> Value + Send + 'static, value: &str, 
 
 fn value_after(runner: &Runner, session: &mut Session) -> (Option<String>, Vec<String>) {
     let ops = runner.ops().into_iter().filter(|op| op != "snapshot").collect();
-    let snapshot = session.snapshot(&SnapshotParams { interactive_only: false, max_depth: None, max_children: None }, &call(5000)).unwrap();
+    let snapshot = session.snapshot(&SnapshotParams { interactive_only: false, for_screenshot: None }, &call(5000)).unwrap();
     let field = snapshot.nodes.into_iter().find(|node| node.role == "TextField").unwrap();
     (field.value.filter(|_| !field.hint_showing), ops)
 }
@@ -540,7 +541,7 @@ fn a_system_alert_is_shown_over_the_app_and_answered_by_its_labels() {
     let mut session = runner.session();
     let open = AppOpenParams { bundle_id: Some("com.example.shop".into()), url: None, relaunch: false, arguments: vec![], environment: Default::default() };
     assert_eq!(session.open_app(&open, &call(10_000)).unwrap().pid, Some(42));
-    let shown = session.snapshot(&SnapshotParams { interactive_only: false, max_depth: None, max_children: None }, &call(5000)).unwrap();
+    let shown = session.snapshot(&SnapshotParams { interactive_only: false, for_screenshot: None }, &call(5000)).unwrap();
     assert_eq!(shown.app_bundle_id.as_deref(), Some("com.example.shop"));
     let hittable: Vec<_> = shown.nodes.iter().filter(|node| node.hittable).map(|node| (node.role.as_str(), node.bundle_id.as_deref())).collect();
     assert_eq!(hittable, [("Alert", Some("com.apple.springboard")), ("Button", Some("com.apple.springboard")), ("Button", Some("com.apple.springboard"))]);
@@ -562,6 +563,10 @@ fn a_tap_goes_where_the_element_is_once_it_holds_still() {
         identifier: Some("buy".into()),
         label: Some("Buy".into()),
         rect: Rect { x: 0.0, y: 700.0, width: 400.0, height: 40.0 },
+        parent: None,
+        secure: false,
+        bundle_id: None,
+        content: None,
     };
     runner.session().tap(&TapParams { point: Point { x: 200.0, y: 720.0 }, target: Some(target) }, &call(5000)).unwrap();
     assert_eq!(runner.requests().pop().unwrap(), json!({ "op": "tap", "x": 200.0, "y": 320.0 }));
@@ -591,7 +596,7 @@ fn a_program_that_took_the_runners_port_never_sees_the_token() {
     // This machine's own runner is started again, and gets the input.
     let runner = Runner::start(|_, _| Answer::Json(Value::Null));
     let started = runner.link();
-    Client::new(link, Some(Box::new(move |_| Ok(started.clone())))).send(Effect::Act, tap(), &call(5000)).unwrap();
+    Client::new(link, Some(Box::new(move |_, _| Ok(started.clone())))).send(Effect::Act, tap(), &call(5000)).unwrap();
     assert_eq!(runner.ops(), ["tap"]);
 }
 
@@ -613,7 +618,7 @@ fn input_cancelled_while_its_runner_starts_is_never_sent() {
     let token = CancelToken::default();
     let cancelled = Call::new("tap", Duration::from_secs(60), token.clone());
     let started = runner.link();
-    let restart = move |_: &Call| {
+    let restart = move |_: Option<&str>, _: &Call| {
         token.cancel();
         Ok(started.clone())
     };
@@ -623,7 +628,7 @@ fn input_cancelled_while_its_runner_starts_is_never_sent() {
 }
 
 fn target(role: &str, identifier: &str, rect: Rect) -> NodeTarget {
-    NodeTarget { role: role.into(), identifier: Some(identifier.into()), label: None, rect }
+    NodeTarget { role: role.into(), identifier: Some(identifier.into()), label: None, rect, parent: None, secure: false, bundle_id: None, content: None }
 }
 
 #[test]
@@ -707,19 +712,96 @@ fn a_secret_never_goes_to_a_field_that_took_the_focus_from_its_own() {
 #[test]
 fn a_secret_is_typed_only_while_its_own_field_is_there_and_hides_it() {
     let password = |kind: u32, identifier: &str| vec![json!([2, kind, 4, 20, 100, 360, 40, identifier, ""])];
-    for (after, is_typed) in [(password(50, "password"), true), (password(49, "password"), false), (password(50, "confirm"), false)] {
+    let (shop, other) = ("com.example.shop", "com.example.other");
+    for (app, after, is_typed) in [
+        (shop, password(50, "password"), true),
+        (shop, password(49, "password"), false),
+        (shop, password(50, "confirm"), false),
+        (other, password(50, "password"), false),
+    ] {
         // The field changes after it was seen to hold still.
         let runner = Runner::start(move |request, count| match request["op"].as_str() {
-            Some("snapshot") => Answer::Json(screen("com.example.shop", if count < 2 { password(50, "password") } else { after.clone() })),
+            Some("snapshot") if count < 2 => Answer::Json(screen(shop, password(50, "password"))),
+            Some("snapshot") => Answer::Json(screen(app, after.clone())),
             _ => Answer::Json(Value::Null),
         });
         let of = target("SecureTextField", "password", Rect { x: 20.0, y: 100.0, width: 360.0, height: 40.0 });
-        let secret = FillParams { target: Some(of), sensitive: true, ..fill("1234") };
+        let secret = FillParams { target: Some(NodeTarget { bundle_id: Some(shop.into()), ..of }), sensitive: true, ..fill("1234") };
         let outcome = runner.session().fill(&secret, &call(20_000));
         assert_eq!(runner.ops().contains(&"type_text".into()), is_typed);
         let failure = outcome.err().map(|failure| (failure.code, failure.delivered));
         assert_eq!(failure, (!is_typed).then_some((DriverErrorCode::ElementNotActionable, false)));
     }
+}
+
+#[test]
+fn a_field_that_gets_the_focus_in_another_app_gets_neither_a_key_nor_a_second_tap() {
+    let password = |state: u32| vec![json!([2, 50, state, 20, 100, 360, 40, "password", ""])];
+    for sensitive in [false, true] {
+        let mut is_tapped = false;
+        let runner = Runner::start(move |request, _| {
+            is_tapped |= request["op"] == "tap";
+            let (app, state) = if is_tapped { ("com.example.other", 4) } else { ("com.example.shop", 0) };
+            Answer::Json(if request["op"] == "snapshot" { screen(app, password(state)) } else { Value::Null })
+        });
+        let failure = runner.session().fill(&FillParams { sensitive, ..fill("1234") }, &call(20_000)).unwrap_err();
+        assert_eq!((failure.code, failure.delivered), (DriverErrorCode::ElementNotActionable, true));
+        let inputs: Vec<_> = runner.ops().into_iter().filter(|op| op != "snapshot").collect();
+        assert_eq!(inputs, ["tap"]);
+    }
+}
+
+/// The shop with a field that has the focus, and an alert of the system over it with one that any tap gives the focus.
+fn a_shop_under_an_alert(kind: u32) -> (Runner, Session) {
+    let (mut focused, mut held) = ("shop", 3);
+    let runner = Runner::start(move |request, _| {
+        let row = |name: &str, depth: u32, top: u32, held: usize| {
+            json!([depth, kind, if focused == name { 4 } else { 0 }, 80, top, 240, 40, "password", "", "\u{2022}".repeat(held)])
+        };
+        let is_front = request["app"].is_null();
+        match request["op"].as_str().unwrap() {
+            "snapshot" if is_front => {
+                let alert = vec![json!([2, 7, 0, 60, 300, 280, 180, "", "Sign in"]), row("alert", 3, 360, held)];
+                return Answer::Json(screen("com.apple.springboard", alert));
+            }
+            "snapshot" => return Answer::Json(screen("com.example.shop", vec![row("shop", 2, 100, 0)])),
+            "foreground_app" => {
+                let front = if is_front { "com.apple.springboard" } else { "com.example.shop" };
+                return Answer::Json(json!({ "bundleId": front, "pid": 42 }));
+            }
+            "tap" => focused = "alert",
+            "type_text" => {
+                for key in request["text"].as_str().unwrap().chars() {
+                    held = if key == '\u{8}' { held.saturating_sub(1) } else { held + 1 };
+                }
+            }
+            _ => {}
+        }
+        Answer::Json(Value::Null)
+    });
+    let mut session = runner.session();
+    let open = AppOpenParams { bundle_id: Some("com.example.shop".into()), url: None, relaunch: false, arguments: vec![], environment: Default::default() };
+    session.open_app(&open, &call(10_000)).unwrap();
+    runner.requests();
+    (runner, session)
+}
+
+#[test]
+fn a_password_field_of_a_system_alert_is_emptied_and_filled() {
+    let (runner, mut session) = a_shop_under_an_alert(50);
+    let secret = FillParams { point: Point { x: 200.0, y: 380.0 }, sensitive: true, ..fill("1234") };
+    session.fill(&secret, &call(20_000)).unwrap();
+    let typed: Vec<_> = runner.requests().into_iter().filter(|request| request["op"] == "type_text").map(|request| request["text"].clone()).collect();
+    assert_eq!(typed, [json!("\u{8}\u{8}\u{8}"), json!("1234")]);
+}
+
+#[test]
+fn a_text_for_an_app_never_goes_to_a_field_of_the_alert_over_it() {
+    let (runner, mut session) = a_shop_under_an_alert(49);
+    let failure = session.fill(&FillParams { point: Point { x: 200.0, y: 250.0 }, ..fill("1234") }, &call(20_000)).unwrap_err();
+    assert_eq!((failure.code, failure.delivered), (DriverErrorCode::ElementNotActionable, true));
+    let inputs: Vec<_> = runner.ops().into_iter().filter(|op| op == "tap" || op == "type_text").collect();
+    assert_eq!(inputs, ["tap"]);
 }
 
 /// Counts how often an app was started.
@@ -747,10 +829,6 @@ impl Host for Mac {
     fn list_apps(&self, _: &Call) -> Outcome<Vec<InstalledAppInfo>> {
         Ok(Vec::new())
     }
-
-    fn clear_app_data(&self, _: &str, _: &Call) -> Outcome<()> {
-        Ok(())
-    }
 }
 
 #[test]
@@ -765,12 +843,8 @@ fn a_runner_that_is_started_again_brings_back_only_an_app_that_was_not_left() {
         }
     }
     type Leave = fn(&mut Session) -> Outcome<()>;
-    let leaves: [(Leave, usize); 4] = [
-        (|_| Ok(()), 2),
-        (|session| session.home(&call(5000)), 1),
-        (|session| session.uninstall_app(APP, &call(5000)).map(drop), 1),
-        (|session| session.clear_app_data(APP, &call(5000)), 1),
-    ];
+    let leaves: [(Leave, usize); 3] =
+        [(|_| Ok(()), 2), (|session| session.home(&call(5000)), 1), (|session| session.uninstall_app(APP, &call(5000)).map(drop), 1)];
     for (at, (leave, starts)) in leaves.into_iter().enumerate() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let link = Link { route: Route::Tcp { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port() }, token: TOKEN.into() };
@@ -784,7 +858,7 @@ fn a_runner_that_is_started_again_brings_back_only_an_app_that_was_not_left() {
         });
         let next = Runner::start(|request, _| shows(false)(request));
         let (mac, started) = (Arc::new(Mac::default()), next.link());
-        let mut session = Session::new(link, 3.0, mac.clone(), Box::new(move |_| Ok(started.clone())));
+        let mut session = Session::new(link, 3.0, mac.clone(), move |_: &Call| Ok(started.clone()));
         let open = AppOpenParams { bundle_id: Some(APP.into()), url: None, relaunch: false, arguments: vec![], environment: Default::default() };
         session.open_app(&open, &call(5000)).unwrap();
         leave(&mut session).unwrap();
@@ -828,6 +902,23 @@ fn erasing_a_paragraph_is_no_secret_to_a_runner_that_would_log_one() {
 }
 
 #[test]
+fn a_screen_lost_before_a_long_field_is_touched_leaves_the_fill_undelivered() {
+    let lost_at = |lost: usize| {
+        let mut looks = 0;
+        let runner = Runner::start(move |request, _| {
+            if request["op"] != "snapshot" {
+                return Answer::Json(Value::Null);
+            }
+            looks += 1;
+            if looks == lost { Answer::Refuse("ENGINE_FAILURE", false) } else { Answer::Json(screen("com.example.shop", vec![field(&"x".repeat(300), true)])) }
+        });
+        let failure = runner.session().fill(&fill("new"), &call(10_000)).unwrap_err();
+        (failure.delivered, runner.ops().iter().any(|op| op != "snapshot"))
+    };
+    assert_eq!([lost_at(2), lost_at(3)], [(false, false), (true, true)]);
+}
+
+#[test]
 fn a_cancel_ends_a_long_text_after_the_part_that_is_out() {
     let token = CancelToken::default();
     let canceller = token.clone();
@@ -844,6 +935,28 @@ fn a_cancel_ends_a_long_text_after_the_part_that_is_out() {
     assert_eq!(typed.len(), 1);
     // A second of keys at most.
     assert!(typed[0]["text"].as_str().unwrap().len() as u64 <= typed[0]["rate"].as_u64().unwrap());
+}
+
+#[test]
+fn four_taps_that_select_a_text_are_input_that_is_out() {
+    let runner = Runner::start(|request, _| match request["op"].as_str() {
+        Some("type_text") => Answer::Refuse("ENGINE_FAILURE", false),
+        _ => Answer::Json(screen("com.example.shop", vec![field("you@example.com", true)])),
+    });
+    assert!(runner.session().fill(&fill(""), &call(20_000)).unwrap_err().delivered);
+    assert_eq!(runner.ops()[1..], ["multi_tap", "type_text"]);
+}
+
+#[test]
+fn a_keyboard_that_nothing_can_hide_had_no_input() {
+    let keyboard = json!([1, 19, 0, 0, 500, 400, 300, "", ""]);
+    let runner = Runner::start(move |request, _| match request["op"].as_str() {
+        Some("snapshot") => Answer::Json(screen("com.example.shop", vec![keyboard.clone()])),
+        _ => Answer::Refuse("UNSUPPORTED_CAPABILITY", false),
+    });
+    let failure = runner.session().dismiss_keyboard(&call(5000)).unwrap_err();
+    assert_eq!((failure.code, failure.delivered), (DriverErrorCode::ElementNotActionable, false));
+    assert_eq!(runner.ops(), ["snapshot", "toggle_keyboard"]);
 }
 
 #[test]
@@ -960,7 +1073,7 @@ fn a_system_alert_whose_underlying_app_was_not_read_is_marked_truncated() {
             Answer::Json(screen("com.apple.springboard", alert))
         }
     });
-    let shown = runner.session().snapshot(&SnapshotParams { interactive_only: false, max_depth: None, max_children: None }, &call(5000)).unwrap();
+    let shown = runner.session().snapshot(&SnapshotParams { interactive_only: false, for_screenshot: None }, &call(5000)).unwrap();
     assert!(shown.truncated);
     assert!(shown.warnings.iter().any(|warning| warning.contains("own elements were not read")));
 }

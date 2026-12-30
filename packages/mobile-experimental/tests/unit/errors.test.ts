@@ -22,10 +22,12 @@ describe('error translation', () => {
     ['INVALID_CONFIG', 'INVALID_CONFIG'],
     ['INVALID_ARGUMENT', 'INVALID_ARGUMENT'],
     ['APP_NOT_OPEN', 'INVALID_STATE'],
+    ['APP_CRASHED', 'INVALID_STATE'],
     ['APP_NOT_INSTALLED', 'TEST_SETUP_FAILED'],
     ['ELEMENT_NOT_FOUND', 'NOT_ACTIONABLE'],
     ['ELEMENT_NOT_ACTIONABLE', 'NOT_ACTIONABLE'],
     ['UNSUPPORTED_CAPABILITY', 'UNSUPPORTED_CAPABILITY'],
+    ['DEVICE_BUSY', 'ENGINE_FAILURE'],
     ['ENGINE_FAILURE', 'ENGINE_FAILURE'],
   ])('maps %s to %s, and to ACTION_MAY_HAVE_COMMITTED once input was delivered', (code, expected) => {
     const cause = failed(code, 'the device said no');

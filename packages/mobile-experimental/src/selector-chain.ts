@@ -1,4 +1,5 @@
 import type { MobilePlatform } from './options.ts';
+import { FLOATING_TAB, FLOATING_TAB_BAR } from './nodes.ts';
 import type { RawNode } from './wire.ts';
 
 type TextKey = 'id' | 'role' | 'text' | 'label' | 'value' | 'placeholder' | 'appname' | 'windowtitle';
@@ -9,7 +10,14 @@ type Term =
   | { readonly key: TextKey; readonly pattern: RegExp }
   | { readonly key: FlagKey; readonly is: boolean };
 
-export type SelectorChain = (nodes: readonly RawNode[], platform: MobilePlatform, isCandidate: (position: number) => boolean) => readonly number[];
+interface Searched {
+  readonly nodes: readonly RawNode[];
+  readonly platform: MobilePlatform;
+  readonly isCandidate: (position: number) => boolean;
+  readonly appNameOf: (position: number) => string | undefined;
+}
+
+export type SelectorChain = (searched: Searched) => readonly number[];
 
 const TEXT_KEYS: ReadonlyMap<string, TextKey> = new Map([
   ['id', 'id'],
@@ -31,9 +39,9 @@ function isFlag(key: string): key is FlagKey {
 
 export function parseChain(raw: string): SelectorChain {
   const alternatives = splitAlternatives(raw).map(parseAlternative);
-  return (nodes, platform, isCandidate) => {
+  return (searched) => {
     for (const terms of alternatives) {
-      const found = nodes.flatMap((_, position) => (isCandidate(position) && terms.every((term) => holds(nodes, position, term, platform)) ? [position] : []));
+      const found = searched.nodes.flatMap((_, position) => (searched.isCandidate(position) && terms.every((term) => holds(searched, position, term)) ? [position] : []));
       if (found.length > 0) return found;
     }
     return [];
@@ -161,10 +169,10 @@ function normalize(text: string): string {
   return text.toLowerCase().split(/\s+/).filter((word) => word !== '').join(' ');
 }
 
-function holds(nodes: readonly RawNode[], position: number, term: Term, platform: MobilePlatform): boolean {
+function holds({ nodes, platform, appNameOf }: Searched, position: number, term: Term): boolean {
   const node = nodes[position] as RawNode;
   if ('is' in term) return term.key === 'checked' ? node.checked === term.is : flagOf(node, term.key, platform) === term.is;
-  const texts = term.key === 'role' ? rolesOf(nodes, position, platform) : [textOf(node, term.key)];
+  const texts = term.key === 'role' ? rolesOf(nodes, position, platform) : [term.key === 'appname' ? appNameOf(position) ?? '' : textOf(node, term.key)];
   return texts.some((text) => ('equals' in term ? normalize(text) === term.equals : term.pattern.test(text)));
 }
 
@@ -185,7 +193,7 @@ function flagOf(node: RawNode, key: Exclude<FlagKey, 'checked'>, platform: Mobil
   }
 }
 
-function textOf(node: RawNode, key: Exclude<TextKey, 'role'>): string {
+function textOf(node: RawNode, key: Exclude<TextKey, 'role' | 'appname'>): string {
   switch (key) {
     case 'id':
       return node.identifier ?? '';
@@ -195,8 +203,6 @@ function textOf(node: RawNode, key: Exclude<TextKey, 'role'>): string {
     case 'value':
     case 'placeholder':
       return node[key] ?? '';
-    case 'appname':
-      return node.appName ?? '';
     case 'windowtitle':
       return node.windowTitle ?? '';
   }
@@ -222,14 +228,16 @@ function kindOf(nodes: readonly RawNode[], position: number, platform: MobilePla
   return described ?? kind ?? plainSpelling(roleOrElement(node));
 }
 
-const TAB_SUBROLES: ReadonlySet<string | undefined> = new Set(['_UITabButton', 'UITabBarButton']);
+const TAB_BUTTONS: ReadonlySet<string | undefined> = new Set(['_UITabButton', 'UITabBarButton']);
 
 function classKind(nodes: readonly RawNode[], position: number, platform: MobilePlatform): string | undefined {
   const node = nodes[position] as RawNode;
   const full = foldedRole(roleOrElement(node));
   const name = platform === 'android' ? full.slice(full.lastIndexOf('.') + 1) : full;
   const kind = platform === 'android' && name === 'textview' ? 'text' : CLASS_KINDS.get(name);
-  return kind === 'button' && (TAB_SUBROLES.has(node.subrole) || sitsInTabs(nodes, position)) ? 'tab' : kind;
+  if (node.subrole === FLOATING_TAB_BAR) return 'tab-bar';
+  if (node.subrole === FLOATING_TAB) return 'tab';
+  return kind === 'button' && (TAB_BUTTONS.has(node.subrole) || sitsInTabs(nodes, position)) ? 'tab' : kind;
 }
 
 function sitsInTabs(nodes: readonly RawNode[], position: number): boolean {
@@ -252,9 +260,8 @@ function foldedRole(role: string): string {
 }
 
 function shortClass(role: string): string {
-  const lower = foldedRole(role);
-  const plain = role.trim().startsWith('AX') ? lower.replace(/^ax/, '') : lower;
-  return plain.slice(Math.max(plain.lastIndexOf('.'), plain.lastIndexOf('/')) + 1);
+  const name = foldedRole(role);
+  return name.slice(name.lastIndexOf('.') + 1);
 }
 
 function takesText(role: string, platform: MobilePlatform): boolean {
@@ -325,63 +332,38 @@ const DESCRIBED_KINDS: ReadonlyMap<string, string> = kinds({
 });
 
 const CLASS_KINDS: ReadonlyMap<string, string> = kinds({
-  application: ['application', 'axapplication'],
-  window: ['window', 'axwindow', 'axfloatingwindow', 'axsystemfloatingwindow'],
-  button: ['button', 'axbutton', 'imagebutton', 'materialbutton', 'appcompatbutton', 'voicedictationbutton'],
-  text: ['statictext', 'text', 'label', 'checkedtextview', 'rctparagraphcomponentview', 'axstatictext'],
-  'text-field': ['textbox', 'textfield', 'securetextfield', 'edittext', 'reactedittext', 'textinputedittext', 'appcompatedittext', 'autocompletetextview', 'multiautocompletetextview', 'axtextfield'],
-  'text-view': ['textview', 'textarea', 'axtextarea'],
+  button: ['button', 'imagebutton', 'materialbutton', 'appcompatbutton', 'voicedictationbutton'],
+  text: ['statictext', 'text', 'label', 'checkedtextview', 'rctparagraphcomponentview'],
+  'text-field': ['textbox', 'textfield', 'securetextfield', 'edittext', 'reactedittext', 'textinputedittext', 'appcompatedittext', 'autocompletetextview', 'multiautocompletetextview'],
+  'text-view': ['textview', 'textarea'],
   search: ['searchfield', 'searchview', 'searchbox', 'search'],
   switch: ['switch', 'switchcompat', 'switchmaterial', 'togglebutton'],
-  checkbox: ['checkbox', 'materialcheckbox', 'axcheckbox'],
-  radio: ['radio', 'radiobutton', 'axradiobutton'],
-  slider: ['slider', 'seekbar', 'appcompatseekbar', 'axslider'],
-  combobox: ['combobox', 'spinner', 'axcombobox'],
+  checkbox: ['checkbox', 'materialcheckbox'],
+  radio: ['radio', 'radiobutton'],
+  slider: ['slider', 'seekbar', 'appcompatseekbar'],
+  combobox: ['combobox', 'spinner'],
   spinbutton: ['spinbutton', 'stepper', 'numberpicker'],
-  picker: ['picker'],
   tab: ['tab', 'bottomnavigationitemview', 'tablayout$tabview'],
   'tab-bar': ['tabbar', 'tablist', 'tablayout', 'tabwidget', 'tabhost', 'bottomnavigationview'],
   'segmented-control': ['segmentedcontrol'],
-  heading: ['heading'],
-  link: ['link', 'axlink'],
-  image: ['image', 'img', 'imageview', 'aximage'],
+  image: ['image', 'img', 'imageview'],
   group: ['group', 'view', 'viewgroup', 'framelayout', 'linearlayout', 'relativelayout', 'constraintlayout'],
-  list: ['list', 'listview', 'abslistview', 'recyclerview', 'gridview', 'axlist'],
+  list: ['list', 'listview', 'abslistview', 'recyclerview', 'gridview'],
   'list-item': ['listitem'],
   collection: ['collectionview'],
-  cell: ['cell', 'axcell'],
-  row: ['row'],
-  table: ['table', 'axtable'],
-  'scroll-area': ['scrollview', 'horizontalscrollview', 'nestedscrollview', 'scrollarea', 'axscrollarea'],
-  scrollbar: ['scrollbar', 'axscrollbar'],
-  tree: ['tree', 'axoutline'],
+  'scroll-area': ['scrollview', 'horizontalscrollview', 'nestedscrollview', 'scrollarea'],
   'tree-item': ['treeitem'],
   'navigation-bar': ['navigationbar'],
-  toolbar: ['toolbar', 'axtoolbar'],
-  menu: ['menu', 'menulistpopup', 'axmenu'],
-  'menu-bar': ['menubar', 'axmenubar'],
-  'menu-item': ['menuitem', 'menubaritem', 'axmenuitem', 'axmenubaritem'],
+  menu: ['menu', 'menulistpopup'],
+  'menu-bar': ['menubar'],
+  'menu-item': ['menuitem', 'menubaritem'],
   alert: ['alert', 'alertdialog'],
-  dialog: ['dialog', 'bottomsheetdialog', 'axdialog', 'axsystemdialog'],
-  sheet: ['sheet', 'axsheet'],
+  dialog: ['dialog', 'bottomsheetdialog'],
   'activity-indicator': ['activityindicator'],
   'progress-indicator': ['progressindicator', 'progressbar'],
   status: ['statusbar', 'status'],
-  webview: ['webview'],
-  document: ['document', 'axwebarea'],
   keyboard: ['keyboard', 'softinputwindow'],
   key: ['key', 'keyboard$key'],
-  form: ['form'],
-  paragraph: ['paragraph'],
-  option: ['option'],
-  note: ['note'],
-  separator: ['separator'],
-  tooltip: ['tooltip'],
-  timer: ['timer'],
-  audio: ['audio'],
-  video: ['video'],
-  footnote: ['footnote'],
   'title-bar': ['titlebar'],
   'date-editor': ['dateeditor'],
-  radiogroup: ['radiogroup'],
 });

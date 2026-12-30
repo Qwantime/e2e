@@ -26,6 +26,7 @@ export interface ProjectedSnapshot {
 
 const ROLE_MAP: Readonly<Record<string, string>> = {
   button: 'button',
+  'pop-up-button': 'button',
   link: 'link',
   'text-field': 'textbox',
   textfield: 'textbox',
@@ -76,6 +77,7 @@ const ROLE_MAP: Readonly<Record<string, string>> = {
 
 const SECURE_KINDS = new Set(['secure-text-field', 'securetextfield', 'password-field']);
 const TEXT_INPUT_ROLES = new Set(['textbox', 'searchbox', 'combobox']);
+const SINGLE_LINE_KINDS = new Set(['text-field', 'textfield', 'search-field', 'secure-text-field', 'securetextfield']);
 
 export function mayTakeText(node: SemanticNode): boolean {
   if (node.role === undefined) return false;
@@ -84,6 +86,10 @@ export function mayTakeText(node: SemanticNode): boolean {
   if (node.value !== undefined) return true;
   const children = node.children ?? [];
   return children.length > 0 && children.every((child) => child.role === 'text' && child.children === undefined);
+}
+
+export function holdsOneLine(entry: ProjectedNode): boolean {
+  return SINGLE_LINE_KINDS.has(entry.kind);
 }
 
 const FIELD_ROLES: ReadonlySet<string> = new Set(['textbox', 'searchbox']);
@@ -346,6 +352,16 @@ function roleOf(kind: string, android: boolean, parentKind: string | undefined):
   return ROLE_MAP[kind] ?? kind;
 }
 
+function isMenuTrigger(source: RawNode, parent: ProjectedNode | undefined): boolean {
+  return parent?.kind === 'pop-up-button' && !isAndroidClass(source.type) && kindOf(source) === 'button'
+    && rawName(source) === undefined && nonEmpty(source.identifier) === undefined;
+}
+
+export function menuTriggerOf(entry: ProjectedNode, index: readonly ProjectedNode[]): ProjectedNode | undefined {
+  if (entry.kind !== 'pop-up-button') return undefined;
+  return index.find((candidate) => candidate.parent === entry && candidate.ref !== '' && isMenuTrigger(candidate.raw, entry));
+}
+
 function containerKind(parent: ProjectedNode | undefined): string | undefined {
   let node = parent;
   while (node?.kind === 'other') node = node.parent;
@@ -549,7 +565,8 @@ export function projectSnapshot(
     const onKeyboard = parentOnKeyboard || keyboard.has(position) || source.keyboardOwned === true || source.role === 'UIRemoteKeyboardWindow' || isKeyboardElement(source);
     const android = isAndroidClass(source.type);
     const spelled = android || kind !== 'other' ? undefined : reactNativeValue(source.value);
-    const role = editableRole(spelled?.role ?? describedRole(source, echoedTexts.has(position)) ?? roleOf(kind, android, containerKind(parent)), source.editable);
+    const typeRole = isMenuTrigger(source, parent) ? 'group' : roleOf(kind, android, containerKind(parent));
+    const role = editableRole(spelled?.role ?? describedRole(source, echoedTexts.has(position)) ?? typeRole, source.editable);
     const editable = source.editable === true || (role !== undefined && TEXT_INPUT_ROLES.has(role));
     const fieldValue = spelled === undefined ? source.value : spelled.value;
     const value = showsHint(source, android, editable) ? '' : fieldValue;
@@ -679,6 +696,14 @@ export function screenRoot(roots: readonly SemanticNode[], viewport: ViewportSiz
     rect: { x: 0, y: 0, width: viewport.width, height: viewport.height },
     ...(roots.length === 0 ? {} : { children: roots }),
   };
+}
+
+const ANDROID_CLOSE_APP = 'android:id/aerr_close';
+
+const ANDROID_WAIT_FOR_APP = 'android:id/aerr_wait';
+
+export function showsCrashDialog(nodes: readonly RawNode[]): boolean {
+  return nodes.some((node) => node.identifier === ANDROID_CLOSE_APP) && !nodes.some((node) => node.identifier === ANDROID_WAIT_FOR_APP);
 }
 
 export function screenTitle(snapshot: ProjectedSnapshot, platform: MobilePlatform): string | undefined {

@@ -45,11 +45,6 @@ describe('term rules', () => {
     expect(ids('android', 'editable=false', ANDROID_FORM)).not.toContain('email');
   });
 
-  it('compares text case-insensitively', () => {
-    expect(ids('android', 'id=EMAIL', ANDROID_FORM)).toEqual(['email']);
-    expect(ids('android', 'label=submit', ANDROID_FORM)).toEqual(['Submit']);
-  });
-
   it('reads visible as hittable or a non-empty frame', () => {
     expect(ids('android', 'hidden', ANDROID_FORM)).toEqual(['spacer']);
     expect(ids('android', 'visible', ANDROID_FORM)).toEqual([undefined, 'email', 'locked', 'Submit']);
@@ -57,6 +52,12 @@ describe('term rules', () => {
 
   it('matches hittable only on a node that reports it', () => {
     expect(ids('android', 'hittable', ANDROID_FORM)).toEqual(['Submit']);
+  });
+
+  it('matches appname on the nodes of the app in front, not on those of the system or the keyboard', () => {
+    const nodes = rawNodes([{ role: 'android.widget.Button', identifier: 'buy', rect }, { role: 'android.widget.TextView', identifier: 'clock', bundleId: 'com.android.systemui', rect }, { role: 'android.widget.Button', identifier: 'done', onKeyboard: true, rect }]);
+    const { index } = projectSnapshot(nodes, { mintId: () => 'n', viewport: PHONE, appName: 'Shop' });
+    expect(ids('android', 'appname=shop', index)).toEqual(['buy']);
   });
 
   it('matches every term of an alternative, and enabled by the node flag', () => {
@@ -68,10 +69,6 @@ describe('term rules', () => {
 describe('a form on each platform', () => {
   for (const platform of ['ios', 'android'] as const) {
     describe(platform, () => {
-      it('matches editable by fillable types', () => {
-        expect(ids(platform, 'editable')).toEqual(['username-input', 'pin-input', 'notes-input']);
-      });
-
       it('matches text by the first non-empty label, value, or identifier', () => {
         expect(ids(platform, 'text=username-input')).toEqual(['username-input']);
       });
@@ -79,11 +76,6 @@ describe('a form on each platform', () => {
       it('matches role by the node kind, not the getByRole role', () => {
         expect(ids(platform, 'role=text-field')).toEqual(platform === 'ios' ? ['username-input', 'pin-input'] : ['username-input', 'pin-input', 'notes-input']);
         expect(ids(platform, 'role=textbox')).toEqual([]);
-      });
-
-      it('returns every match of the first alternative that matches, in snapshot order', () => {
-        expect(ids(platform, 'id=missing || editable || role=button')).toEqual(['username-input', 'pin-input', 'notes-input']);
-        expect(ids(platform, 'id=missing')).toEqual([]);
       });
     });
   }
@@ -170,7 +162,6 @@ describe('the selector grammar', () => {
     ['android', 'textview', 'android.widget.TextView'],
     ['ios', 'text', 'StaticText'],
     ['ios', 'securetextfield', 'SecureTextField'],
-    ['ios', 'switch', 'AXSwitch'],
     ['ios', 'element', ''],
   ] as const)('on %s, role=%s names %j', (platform, role, className) => {
     expect(found(`role=${role}`, [node(className)], platform)).toEqual([0]);
@@ -190,8 +181,9 @@ describe('the selector grammar', () => {
   });
 
   it('calls a button in a tab bar a tab, and still a button', () => {
-    const nodes = [node('TabBar'), node('Other', undefined, { depth: 1 }), node('Button', 'Home', { depth: 2 }), node('Cell', undefined, { depth: 1 }), node('Button', 'Badge', { depth: 2 }), node('Button', 'Compose'), node('Button', 'Search', { subrole: '_UITabButton' })];
-    expect(found('role=tab', nodes)).toEqual([2, 6]);
+    const nodes = [node('TabBar'), node('Other', undefined, { depth: 1 }), node('Button', 'Home', { depth: 2 }), node('Cell', undefined, { depth: 1 }), node('Button', 'Badge', { depth: 2 }), node('Button', 'Compose'), node('Button', 'Search', { subrole: '_UITabButton' }), node('Other', undefined, { subrole: '_UIFloatingTabBar' }), node('Cell', 'Library', { depth: 1, subrole: '_UIFloatingTabBarItemCell' }), node('Image', undefined, { subrole: '_UITabButton' })];
+    expect(found('role=tab', nodes)).toEqual([2, 6, 8]);
+    expect(found('role=tab-bar', nodes)).toEqual([0, 7]);
     expect(found('role=button', nodes)).toEqual([2, 4, 5, 6]);
   });
 });

@@ -21,6 +21,8 @@ pub struct Capture {
     /// The display in points, whichever way the runner itself is turned.
     screen: (f64, f64),
     truncated: bool,
+    #[serde(rename = "keyboardTruncated")]
+    keyboard_truncated: Option<bool>,
     nodes: Vec<Row>,
 }
 
@@ -84,6 +86,7 @@ fn node(index: usize, row: Row) -> RawNode {
     node.focused = row.flags & 4 != 0;
     node.heading = row.flags & 8 != 0;
     node.scrollable = scrolls(role);
+    node.overflows = node.scrollable && row.flags & 16 != 0;
     node.secure = role == "SecureTextField";
     match role {
         "Switch" | "Toggle" | "CheckBox" | "RadioButton" => node.checked = value.as_deref().and_then(toggled),
@@ -158,7 +161,7 @@ impl Capture {
         }
         let mut nodes: Vec<RawNode> = self.nodes.into_iter().enumerate().map(|(index, row)| node(index, row)).collect();
         let ends = subtree_ends(&nodes);
-        let keyboard = mark_keyboard(&mut nodes, &ends, viewport, self.truncated);
+        let keyboard = mark_keyboard(&mut nodes, &ends, viewport, self.keyboard_truncated.unwrap_or(self.truncated));
         mark_hidden(&mut nodes, &ends);
         mark_hittable(&mut nodes, &ends, viewport, keyboard);
         mark_invisible(&mut nodes, viewport);
@@ -166,6 +169,7 @@ impl Capture {
             app_name: nodes.first().and_then(|root| root.label.clone()),
             app_bundle_id: (!self.app.is_empty()).then_some(self.app),
             nodes,
+            hidden_secure: None,
             viewport,
             scale: self.scale,
             unit: CoordinateUnit::Pt,
@@ -179,7 +183,7 @@ impl Capture {
 }
 
 /// Finds the keyboard, its suggestion bar included, and marks its nodes.
-fn mark_keyboard(nodes: &mut [RawNode], ends: &[usize], viewport: ViewportSize, truncated: bool) -> KeyboardInfo {
+fn mark_keyboard(nodes: &mut [RawNode], ends: &[usize], viewport: ViewportSize, keyboard_truncated: bool) -> KeyboardInfo {
     let screen = viewport.rect();
     let mut frame: Option<Rect> = None;
     let mut keys = false;
@@ -199,11 +203,19 @@ fn mark_keyboard(nodes: &mut [RawNode], ends: &[usize], viewport: ViewportSize, 
         nodes[at..end].iter_mut().for_each(|node| node.on_keyboard = true);
         if let Some(frame) = frame.as_mut().filter(|_| keyboard && !shown.is_empty()) {
             // The keys that switch the keyboard and dictate are under it, and beside it in its window.
-            let window = nodes[..at].iter().rposition(|node| node.role == "Window").map_or(at..at, |window| window..ends[window]);
+            let window = (0..at).rfind(|&window| nodes[window].role == "Window" && ends[window] > at).map_or(at..at, |window| window + 1..ends[window]);
             for node in &mut nodes[window] {
-                if node.rect.center().y >= shown.y + shown.height && node.rect.overlaps(&screen) {
+                let within_keyboard_width = node.rect.x < shown.x + shown.width && node.rect.x + node.rect.width > shown.x;
+                if matches!(node.role.as_str(), "Button" | "Key")
+                    && node.rect.height < screen.height * 0.4
+                    && node.rect.center().y >= shown.y + shown.height
+                    && node.rect.overlaps(&screen)
+                    && within_keyboard_width
+                {
                     node.on_keyboard = true;
-                    *frame = frame.union(&node.rect.clip(&screen));
+                    if shown.width >= screen.width * 0.95 {
+                        *frame = frame.union(&node.rect.clip(&screen));
+                    }
                 }
             }
         }
@@ -212,8 +224,7 @@ fn mark_keyboard(nodes: &mut [RawNode], ends: &[usize], viewport: ViewportSize, 
     match frame {
         // With a hardware keyboard attached, the suggestion bar alone is no keyboard.
         Some(frame) if keys => KeyboardInfo::Visible { frame },
-        // It is near the leaves of a deep tree, so a cut one may have lost it.
-        _ if truncated => KeyboardInfo::Unknown,
+        _ if keyboard_truncated => KeyboardInfo::Unknown,
         _ => KeyboardInfo::Absent,
     }
 }
@@ -269,20 +280,20 @@ fn scroll_bar(node: &RawNode) -> Option<ScrollBar> {
 fn mark_hittable(nodes: &mut [RawNode], ends: &[usize], viewport: ViewportSize, keyboard: KeyboardInfo) {
     let alert = alert(nodes).map(|at| at..ends[at]);
     let bars: Vec<Bar> = (0..nodes.len()).filter_map(|at| Bar::at(nodes, ends, at, viewport)).collect();
-    // The scrollers around the current node, with their depth.
-    let mut around: Vec<(u32, Rect)> = Vec::new();
+    // The scrollers around the current node, with their depth, frame, and whether they clip to their bounds.
+    let mut around: Vec<(u32, Rect, bool)> = Vec::new();
     for (at, node) in nodes.iter_mut().enumerate() {
-        while around.last().is_some_and(|(outer, _)| *outer >= node.depth) {
+        while around.last().is_some_and(|(outer, ..)| *outer >= node.depth) {
             around.pop();
         }
         let center = node.rect.center();
         let under_keyboard = matches!(keyboard, KeyboardInfo::Visible { frame } if !node.on_keyboard && frame.contains(center));
         let behind_alert = alert.as_ref().is_some_and(|alert| !alert.contains(&at));
         let under_bar = !around.is_empty() && bars.iter().any(|bar| bar.covers(at, center));
-        let shown = !node.rect.is_empty() && viewport.contains(center) && around.iter().all(|(_, frame)| frame.contains(center));
+        let shown = !node.rect.is_empty() && viewport.contains(center) && around.iter().all(|(_, frame, clips)| !*clips || frame.contains(center));
         node.hittable = node.enabled && shown && !under_keyboard && !behind_alert && !under_bar;
         if node.scrollable && !node.rect.is_empty() {
-            around.push((node.depth, node.rect));
+            around.push((node.depth, node.rect, !node.overflows));
         }
     }
 }
@@ -309,7 +320,7 @@ fn mark_invisible(nodes: &mut [RawNode], viewport: ViewportSize) {
                 nodes[*parent].invisible = false;
             }
         }
-        if nodes[at].scrollable && !empty {
+        if nodes[at].scrollable && !nodes[at].overflows && !empty {
             around.push((depth, part));
         }
         parents.push(at);
@@ -612,6 +623,26 @@ mod tests {
     }
 
     #[test]
+    fn a_floating_keyboard_does_not_fill_its_window() {
+        let capture = json!({
+            "app": "a", "orientation": 1, "scale": 2.0, "screen": [1024.0, 1366.0], "truncated": false,
+            "nodes": [
+                [0, 2, 0, 0, 0, 1024, 1366],
+                [1, 4, 0, 0, 0, 1024, 1366],
+                [2, 9, 0, 50, 500, 140, 44, "", "Keep editing"],
+                [1, 4, 0, 0, 0, 1024, 1366],
+                [2, 1, 0, 0, 0, 1024, 1366],
+                [3, 19, 0, 500, 320, 300, 240],
+                [4, 20, 0, 520, 400, 40, 40, "", "q"],
+            ],
+        });
+        let read = serde_json::from_value::<Capture>(capture).unwrap().into_snapshot(1.0);
+        assert_eq!(read.keyboard, KeyboardInfo::Visible { frame: Rect { x: 500.0, y: 320.0, width: 300.0, height: 240.0 } });
+        assert!(read.nodes[2].hittable);
+        assert!(!read.nodes[3].on_keyboard && !read.nodes[4].on_keyboard);
+    }
+
+    #[test]
     fn what_is_wholly_scrolled_away_is_invisible() {
         let read = snapshot(
             1,
@@ -633,8 +664,12 @@ mod tests {
 
     #[test]
     fn a_cut_tree_does_not_say_that_the_keyboard_is_gone() {
-        let cut = json!({ "app": "a", "orientation": 1, "scale": 3.0, "screen": [400.0, 800.0], "truncated": true, "nodes": [[0, 2, 0, 0, 0, 400, 800]] });
-        assert_eq!(serde_json::from_value::<Capture>(cut).unwrap().into_snapshot(1.0).keyboard, KeyboardInfo::Unknown);
+        let mut cut = json!({ "app": "a", "orientation": 1, "scale": 3.0, "screen": [400.0, 800.0], "truncated": true, "nodes": [[0, 2, 0, 0, 0, 400, 800]] });
+        assert_eq!(serde_json::from_value::<Capture>(cut.clone()).unwrap().into_snapshot(1.0).keyboard, KeyboardInfo::Unknown);
+        cut["keyboardTruncated"] = json!(false);
+        let read = serde_json::from_value::<Capture>(cut).unwrap().into_snapshot(1.0);
+        assert!(read.truncated);
+        assert_eq!(read.keyboard, KeyboardInfo::Absent);
     }
 
     #[test]
@@ -672,6 +707,34 @@ mod tests {
         );
         assert_eq!(hittable(&read), ["Row", "Vertical scroll bar, 3 pages", "Back", "In a sheet"]);
         assert_eq!((read.nodes[3].hidden_above, read.nodes[3].hidden_below), (false, true));
+    }
+
+    #[test]
+    fn an_overflowing_scroller_keeps_its_outside_on_screen_controls_visible_and_hittable() {
+        let read = snapshot(
+            1,
+            json!([
+                [0, 2, 0, 0, 0, 400, 800],
+                [1, 4, 0, 0, 0, 400, 800],
+                [2, 1, 0, 0, 0, 400, 800],
+                [3, 46, 16, 20, 100, 300, 60, "scroll-bar"],
+                [4, 9, 0, 30, 40, 200, 20, "scroll-under-bar", "UnderBar"],
+                [4, 9, 0, 30, 110, 200, 40, "scroll-inside", "Inside"],
+                [4, 9, 0, 30, 180, 200, 40, "scroll-below", "Below"],
+                [4, 9, 0, 30, 850, 200, 40, "scroll-off", "Off"],
+                [3, 21, 0, 0, 0, 400, 90],
+                [4, 9, 0, 0, 40, 60, 40, "", "Back"],
+                [3, 46, 0, 20, 300, 300, 60, "clipped-bar"],
+                [4, 9, 0, 30, 380, 200, 40, "clipped-below", "Clipped"]
+            ]),
+        );
+        assert_eq!(hittable(&read), ["Inside", "Below", "Back"]);
+        assert!(read.nodes[3].overflows);
+        assert!(!read.nodes[6].invisible);
+        assert!(read.nodes[7].invisible);
+        assert!(read.nodes[11].invisible);
+        assert_eq!((read.nodes[3].hidden_above, read.nodes[3].hidden_below), (true, true));
+        assert_eq!((read.nodes[10].hidden_above, read.nodes[10].hidden_below), (false, true));
     }
 
     #[test]

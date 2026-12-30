@@ -3,21 +3,21 @@
 //! It is the framework `simctl` calls, so every method here does what the `simctl` command of its name does, without the
 //! 100 ms and more that a new process costs.
 
-use super::hid::SendRight;
+use super::hid::{Hid, SendRight};
 use super::objc::*;
 use crate::call::Call;
-use crate::ios_xctest::developer_dir;
+use crate::ios_xctest::{developer_dir, run};
 use crate::types::*;
 use block2::RcBlock;
-use objc2::rc::{Allocated, Retained};
+use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{class, msg_send, sel};
+use objc2::{msg_send, sel};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSSize, NSString, NSURL};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 const CORE_SIMULATOR: &str = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/CoreSimulator";
@@ -33,6 +33,9 @@ const BOOTED: u64 = 3;
 
 /// Holds SpringBoard's process id once it took over the screen.
 const HOME_SCREEN_UP: &str = "com.apple.springboard.finishedstartup";
+
+/// The photos of a person, to read and to change.
+const PHOTOS: &str = "kTCCServicePhotos";
 
 const DEFAULTS: &str = "usr/bin/defaults";
 
@@ -99,17 +102,13 @@ fn family_of(product_family: i32) -> Option<Family> {
 /// An installed app, and where its files are on this Mac.
 pub struct App {
     pub info: InstalledAppInfo,
+    pub bundle: Option<PathBuf>,
     pub data: Option<PathBuf>,
     pub groups: Vec<PathBuf>,
 }
 
+#[derive(Clone)]
 pub struct Device(Shared<Id>);
-
-impl Clone for Device {
-    fn clone(&self) -> Self {
-        Self::new(self.0.0.clone())
-    }
-}
 
 impl Device {
     fn new(object: Id) -> Self {
@@ -204,7 +203,12 @@ impl Device {
             // A device that was up before this process connected may have no status to tell.
             status.is_none_or(|status| unsafe { msg_send![&*status, isTerminalStatus] })
         });
-        migrated && (self.family() == Some(Family::Tv) || self.notify_state(HOME_SCREEN_UP).is_ok_and(|springboard| springboard != 0))
+        migrated && (self.family() == Some(Family::Tv) || self.home_screen().is_ok_and(|springboard| springboard.is_some()))
+    }
+
+    /// The process of the home screen, once it is up.
+    pub fn home_screen(&self) -> Outcome<Option<i32>> {
+        Ok(i32::try_from(self.notify_state(HOME_SCREEN_UP)?).ok().filter(|pid| *pid > 0))
     }
 
     pub fn info(&self) -> DeviceInfo {
@@ -219,9 +223,8 @@ impl Device {
         }
     }
 
-    /// Boots the device, or waits out a boot that runs. `early` runs as soon as the device takes connections, long before
-    /// the system finished starting, and not for a device that was up already, which another session may drive.
-    pub fn boot(&self, call: &Call, early: impl FnOnce(&Self)) -> Outcome<()> {
+    /// Boots the device, or waits out a boot that runs.
+    pub fn boot(&self, call: &Call) -> Outcome<()> {
         let was_up = self.is_booted();
         // A device that is shutting down boots only once it is down.
         while !matches!(self.state(), SHUTDOWN | 2 | BOOTED) {
@@ -240,8 +243,10 @@ impl Device {
         while !self.is_booted() {
             call.wait(TICK)?;
         }
+        // Input has to be claimed before another tool does, and works as soon as the device takes connections, long before the
+        // system finished starting. A device that was up already may be driven by another session.
         if !was_up {
-            early(self);
+            drop(Hid::connect(self, Arc::default(), call));
         }
         while !self.finished_boot() {
             call.wait(TICK * 4)?;
@@ -459,15 +464,20 @@ impl Device {
     }
 
     /// Sets one of `privacy_services`.
-    pub fn set_privacy(&self, service: &str, bundle_id: &str, state: PermissionState) -> Outcome<()> {
-        let service = ns(service);
+    pub fn set_privacy(&self, service: &str, bundle_id: &str, state: PermissionState, call: &Call) -> Outcome<()> {
+        let name = ns(service);
         match state {
             PermissionState::Reset => {
-                attempt!("resetting a permission", self.object(), resetPrivacyAccessForService: &*service, bundleID: &*ns(bundle_id))
+                attempt!("resetting a permission", self.object(), resetPrivacyAccessForService: &*name, bundleID: &*ns(bundle_id))
             }
             state => {
                 let granted = state == PermissionState::Grant;
-                attempt!("setting a permission", self.object(), setPrivacyAccessForService: &*service, bundleID: &*ns(bundle_id), granted: granted)
+                attempt!("setting a permission", self.object(), setPrivacyAccessForService: &*name, bundleID: &*ns(bundle_id), granted: granted)?;
+                if granted && service == PHOTOS {
+                    let data = string_of(self.object(), sel!(dataPath)).unwrap_or_default();
+                    grant_all_photos(&Path::new(&data).join("Library/TCC/TCC.db"), bundle_id, call)?;
+                }
+                Ok(())
             }
         }
     }
@@ -597,9 +607,7 @@ impl Device {
         guarded(|| {
             let name = language.split('-').next()?;
             let file = self.runtime_root()?.join(format!("System/Library/TextInput/TextInput_{name}.bundle/InputMode_{name}.plist"));
-            let url = file_url(&file.to_string_lossy());
-            let modes: Option<Id> = unsafe { msg_send![class!(NSDictionary), dictionaryWithContentsOfURL: &*url] };
-            let defaults = entry(as_dict(modes.as_deref()?)?, "UIKeyboardDefaultLanguageInputModes")?;
+            let defaults = entry(as_dict(&*read_plist(&file)?)?, "UIKeyboardDefaultLanguageInputModes")?;
             let modes = broader(&language.replace('-', "_")).find_map(|language| entry(as_dict(&defaults)?, language))?;
             Some(modes.downcast_ref::<NSArray>()?.iter().filter_map(|mode| mode.downcast_ref::<NSString>().map(ToString::to_string)).collect())
         })
@@ -644,8 +652,8 @@ impl Device {
     /// The switches of a domain as its file has them, or `None` for one that was never set. Empty when the read failed.
     fn switches(&self, domain: &str, keys: &[&str]) -> Vec<Option<bool>> {
         guarded(|| {
-            let url = file_url(&format!("{}/Library/Preferences/{domain}.plist", string_of(self.object(), sel!(dataPath)).unwrap_or_default()));
-            let set: Option<Id> = unsafe { msg_send![class!(NSDictionary), dictionaryWithContentsOfURL: &*url] };
+            let data = string_of(self.object(), sel!(dataPath)).unwrap_or_default();
+            let set = read_plist(&Path::new(&data).join(format!("Library/Preferences/{domain}.plist")));
             let is_on = |key: &&str| Some(as_dict(set.as_deref()?).and_then(|set| entry(set, key))?.downcast_ref::<NSNumber>()?.as_bool());
             keys.iter().map(is_on).collect()
         })
@@ -738,6 +746,7 @@ fn app(bundle_id: &str, info: &Dict) -> App {
             version: text("CFBundleShortVersionString").or_else(|| text("CFBundleVersion")),
             system: text("ApplicationType").is_some_and(|kind| kind != "User"),
         },
+        bundle: entry_text(info, "Path").map(PathBuf::from),
         data: entry(info, "DataContainer").and_then(path),
         groups: groups.into_iter().filter_map(path).collect(),
     }
@@ -834,12 +843,33 @@ fn with_us_keys(modes: &[String]) -> String {
     format!("(\"{}\")", list.join("\",\""))
 }
 
+/// CoreSimulator, and with it `simctl`, writes a grant of the photos the way iOS did before an app could have only some of
+/// them. An app that asks then gets the prompt for "additional access" all the same, so this writes what its answer does.
+fn grant_all_photos(database: &Path, bundle_id: &str, call: &Call) -> Outcome<()> {
+    let failed = |why: &str| DriverFailure::engine(format!("could not grant all photos: {why}"));
+    // `sqlite3` makes a database that is not there.
+    if !(database.is_absolute() && database.is_file()) {
+        return Err(failed(&format!("the simulator keeps no permissions at \"{}\"", database.display())));
+    }
+    let client = bundle_id.replace('\'', "''");
+    let granted = format!("service = '{PHOTOS}' AND client = '{client}' AND client_type = 0 AND auth_value = 2");
+    let sql =
+        format!("UPDATE access SET auth_version = 2 WHERE {granted} AND auth_version < 2; SELECT count(*) FROM access WHERE {granted} AND auth_version >= 2;");
+    // The simulator has the database open as well. The user's own `.sqliterc` can change how the count is written.
+    let sqlite = run(std::process::Command::new("/usr/bin/sqlite3").args(["-init", "/dev/null", "-cmd", ".timeout 2000", "--"]).arg(database).arg(sql), call)?;
+    match sqlite.text().trim().parse::<u64>() {
+        _ if !sqlite.ok => Err(failed(&sqlite.complaint())),
+        Ok(rows) if rows >= 1 => Ok(()),
+        _ => Err(failed("the simulator did not write the grant down")),
+    }
+}
+
 /// The names CoreSimulator knows a permission by. `simctl`'s short ones are refused.
 pub fn privacy_services(permission: Permission) -> Outcome<&'static [&'static str]> {
-    const ALL: [&str; 12] = [
+    const ALL: [&str; 11] = [
         "kTCCServiceCamera",
         "kTCCServiceMicrophone",
-        "kTCCServicePhotos",
+        PHOTOS,
         "kTCCServicePhotosAdd",
         "kTCCServiceAddressBook",
         "kTCCServiceCalendar",
@@ -847,15 +877,14 @@ pub fn privacy_services(permission: Permission) -> Outcome<&'static [&'static st
         "kTCCServiceMotion",
         "kTCCServiceSiri",
         "kTCCServiceMediaLibrary",
-        "__CoreLocationWhenInUse",
+        // Without `WhenInUse`: CoreLocation keeps one answer, and the last one set is it.
         "__CoreLocationAlways",
     ];
     Ok(match permission {
-        // `Always` alone: CoreLocation keeps one answer, and the last one set is it.
-        Permission::All => const { &[ALL[0], ALL[1], ALL[2], ALL[3], ALL[4], ALL[5], ALL[6], ALL[7], ALL[8], ALL[9], ALL[11]] },
+        Permission::All => &ALL,
         Permission::Camera => &["kTCCServiceCamera"],
         Permission::Microphone => &["kTCCServiceMicrophone"],
-        Permission::Photos => &["kTCCServicePhotos", "kTCCServicePhotosAdd"],
+        Permission::Photos => &[PHOTOS, "kTCCServicePhotosAdd"],
         Permission::Contacts => &["kTCCServiceAddressBook"],
         Permission::Calendar => &["kTCCServiceCalendar"],
         Permission::Reminders => &["kTCCServiceReminders"],
@@ -915,20 +944,11 @@ impl Drop for Build {
 }
 
 fn unpack(archive: &Path, into: &Path, call: &Call) -> Outcome<PathBuf> {
-    let failed = |error: std::io::Error| DriverFailure::engine(format!("could not unpack {}: {error}", archive.display()));
-    let mut ditto = std::process::Command::new("/usr/bin/ditto").arg("-xk").arg(archive).arg(into).spawn().map_err(failed)?;
-    let status = loop {
-        if let Some(status) = ditto.try_wait().map_err(failed)? {
-            break status;
-        }
-        if let Err(failure) = call.wait(TICK) {
-            let _ = ditto.kill();
-            let _ = ditto.wait();
-            return Err(failure);
-        }
-    };
-    let unpacked = if status.success() { children(&into.join("Payload"))? } else { Vec::new() };
-    unpacked
+    let ditto = run(std::process::Command::new("/usr/bin/ditto").arg("-xk").arg(archive).arg(into), call)?;
+    if !ditto.ok {
+        return Err(DriverFailure::invalid_argument(format!("could not unpack {}: {}", archive.display(), ditto.complaint())));
+    }
+    children(&into.join("Payload"))?
         .into_iter()
         .find(|path| path.extension().is_some_and(|extension| extension == "app"))
         .ok_or_else(|| DriverFailure::invalid_argument(format!("{} holds no app", archive.display())))
@@ -943,9 +963,7 @@ pub struct BundleInfo {
 /// What an `.app` says about itself.
 pub fn bundle_info(bundle: &Path) -> Option<BundleInfo> {
     guarded(|| {
-        let url = file_url(&bundle.join("Info.plist").to_string_lossy());
-        let info: Option<Id> = unsafe { msg_send![class!(NSDictionary), dictionaryWithContentsOfURL: &*url] };
-        let info = info?;
+        let info = read_plist(&bundle.join("Info.plist"))?;
         let info = as_dict(&info)?;
         let platforms = entry(info, "CFBundleSupportedPlatforms");
         let platforms = platforms.as_deref().and_then(|list| list.downcast_ref::<NSArray>());
@@ -955,6 +973,28 @@ pub fn bundle_info(bundle: &Path) -> Option<BundleInfo> {
             platforms: platforms.map(|list| list.iter().filter_map(|item| Some(item.downcast_ref::<NSString>()?.to_string())).collect()).unwrap_or_default(),
         })
     })
+}
+
+/// Whether an `.app` claims the scheme of a link, so that opening the link starts it. A web link opens in the browser, even
+/// when the app lists its scheme.
+pub fn claims_link(bundle: &Path, url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else { return false };
+    if ["", "http", "https"].iter().any(|other| scheme.eq_ignore_ascii_case(other)) {
+        return false;
+    }
+    guarded(|| {
+        let info = read_plist(&bundle.join("Info.plist"))?;
+        let types = entry(as_dict(&info)?, "CFBundleURLTypes")?;
+        let claimed = types.downcast_ref::<NSArray>()?.iter().any(|kind| {
+            let schemes = as_dict(&kind).and_then(|kind| entry(kind, "CFBundleURLSchemes"));
+            let schemes = schemes.as_deref().and_then(|schemes| schemes.downcast_ref::<NSArray>());
+            schemes.is_some_and(|schemes| {
+                schemes.iter().any(|claimed| claimed.downcast_ref::<NSString>().is_some_and(|claimed| claimed.to_string().eq_ignore_ascii_case(scheme)))
+            })
+        });
+        Some(claimed)
+    })
+    .unwrap_or(false)
 }
 
 /// The file a process runs. A simulator's processes are this Mac's own.
@@ -990,16 +1030,24 @@ pub fn ends_within(pid: i32, limit: Duration, call: &Call) -> Outcome<bool> {
     Ok(call.until(limit, TICK, || Ok((!is_running(pid)).then_some(())))?.is_some())
 }
 
-/// A new `NSUUID`, which names a callback of this process.
-pub fn new_uuid() -> Id {
-    let allocated: Allocated<AnyObject> = unsafe { msg_send![class!(NSUUID), alloc] };
-    unsafe { msg_send![allocated, init] }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CancelToken;
+    use crate::call::CancelToken;
+
+    #[test]
+    fn an_app_claims_the_schemes_of_all_its_url_types_in_any_case() {
+        let bundle = std::env::temp_dir().join(format!("e2e-claims-{}.app", std::process::id()));
+        std::fs::create_dir_all(&bundle).expect("a bundle");
+        let info = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleURLTypes</key><array>
+            <dict><key>CFBundleURLName</key><string>no schemes</string></dict>
+            <dict><key>CFBundleURLSchemes</key><array><string>shop</string><string>Shop-Beta</string><string>https</string><string></string></array></dict></array></dict></plist>"#;
+        std::fs::write(bundle.join("Info.plist"), info).expect("its Info.plist");
+        let claimed = ["shop://orders/42", "SHOP://", "shop-beta://x", "shops://x", "https://shop.example", "HTTPS://shop.example", "://x", "shop"]
+            .map(|url| claims_link(&bundle, url));
+        std::fs::remove_dir_all(&bundle).expect("no bundle left");
+        assert_eq!(claimed, [true, true, true, false, false, false, false, false]);
+    }
 
     #[test]
     fn a_process_that_ends_a_moment_later_is_waited_for_and_one_that_stays_is_not() {
@@ -1104,6 +1152,30 @@ mod tests {
         assert!(refused.hint.is_some_and(|hint| hint.contains("alert")));
     }
 
+    /// Rows of an iPhone 17 Pro on iOS 26.5. An app whose row stays at version 1 gets a prompt in spite of the grant.
+    #[test]
+    fn a_grant_of_the_photos_is_of_all_of_them_and_for_one_app() {
+        let call = Call::new("setPermission", Duration::from_secs(30), Default::default());
+        let database = std::env::temp_dir().join(format!("e2e-tcc-{}-{}.db", std::process::id(), uptime_ns()));
+        let grant = |database: &Path, bundle_id: &str| grant_all_photos(database, bundle_id, &call).map_err(|failure| failure.message);
+        assert!(grant(&database, "app.shop").is_err_and(|message| message.contains("keeps no permissions")));
+        assert!(!database.exists(), "it was made");
+        assert!(grant(Path::new("Cargo.toml"), "app.shop").is_err(), "a path that depends on where this runs");
+
+        let query =
+            |sql: &str| run(std::process::Command::new("/usr/bin/sqlite3").args(["-init", "/dev/null"]).arg(&database).arg(sql), &call).expect("sqlite").text();
+        query(
+            "CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER, auth_value INTEGER, auth_version INTEGER);
+             INSERT INTO access VALUES ('kTCCServicePhotos', 'app.shop', 0, 2, 1), ('kTCCServicePhotosAdd', 'app.shop', 0, 2, 1),
+                 ('kTCCServicePhotos', 'app.o''x', 0, 2, 1), ('kTCCServicePhotos', 'app.denied', 0, 0, 1);",
+        );
+        let grants = ["app.shop", "app.shop", "app.o'x", "app.denied", "app.missing"].map(|bundle_id| grant(&database, bundle_id).is_ok());
+        let changed = query("SELECT service, client FROM access WHERE auth_version = 2 ORDER BY client DESC");
+        std::fs::remove_file(&database).expect("the database");
+        assert_eq!(grants, [true, true, true, false, false]);
+        assert_eq!(changed.trim(), "kTCCServicePhotos|app.shop\nkTCCServicePhotos|app.o'x");
+    }
+
     #[test]
     fn a_rotation_is_the_event_springboard_reads() {
         let message = rotation_message(0x1234, Orientation::LandscapeRight);
@@ -1127,6 +1199,17 @@ mod tests {
         std::fs::remove_dir_all(&directory).expect("removed");
         assert_eq!(failure.code, DriverErrorCode::InvalidArgument);
         assert!(failure.message.contains("built for iPhoneOS"), "{}", failure.message);
+    }
+
+    #[test]
+    fn an_archive_that_cannot_be_unpacked_says_why() {
+        let archive = std::env::temp_dir().join(format!("e2e-cut-off-{}.ipa", uptime_ns()));
+        std::fs::write(&archive, "PK, and then nothing").expect("a file");
+        let failure = Build::open(&archive.to_string_lossy(), &Call::new("installApp", Duration::from_secs(60), Default::default())).err();
+        std::fs::remove_file(&archive).expect("removed");
+        let failure = failure.expect("it is no archive");
+        assert_eq!(failure.code, DriverErrorCode::InvalidArgument);
+        assert!(failure.message.contains("could not unpack") && failure.message.contains("ditto"), "{}", failure.message);
     }
 
     #[test]

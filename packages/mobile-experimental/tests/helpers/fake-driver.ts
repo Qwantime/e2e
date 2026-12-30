@@ -1,6 +1,6 @@
 import type { DriverCall, MobileDriver, MobileDriverOperations, OpenMobileDriver } from '../../src/driver.ts';
 import type { MobilePlatform } from '../../src/options.ts';
-import type { DeviceInfo, DeviceSessionConfig, DriverErrorCode, DriverFailure, Envelope } from '../../src/wire.ts';
+import type { DeviceInfo, DeviceSessionConfig, DriverErrorCode, DriverFailure, Envelope, ForegroundAppInfo } from '../../src/wire.ts';
 import { screenOf, SETTINGS_ID, SETTINGS_SNAPSHOT, type ScreenFixture } from './screens.ts';
 
 export type DriverMethod = keyof MobileDriverOperations | keyof MobileDriver | 'close';
@@ -18,7 +18,9 @@ export interface RecordedCall {
 export interface FakeDriver {
   readonly driver: MobileDriver;
   readonly calls: RecordedCall[];
+  readonly reserved: ReadonlySet<string>;
   respond(method: DriverMethod, responder: Responder): void;
+  holdElsewhere(...ids: readonly string[]): void;
   list(...devices: readonly (string | Partial<DeviceInfo>)[]): void;
   methods(from?: number): DriverMethod[];
   steps(from?: number): DriverMethod[];
@@ -37,8 +39,8 @@ export class Refusal extends Error {
   }
 }
 
-export function held(device: string): Refusal {
-  return new Refusal('ENGINE_FAILURE', `another session drives the device ${device}`, { retryable: true });
+function held(device: string): Refusal {
+  return new Refusal('DEVICE_BUSY', `another session drives the device ${device}`, { retryable: true });
 }
 
 export function unreadable(): Refusal {
@@ -65,8 +67,10 @@ function described({ method, args }: RecordedCall): unknown[] {
 
 export function createFakeDriver(platform: MobilePlatform = 'ios', coordinates: 'dp' | 'px' = 'dp'): FakeDriver {
   const calls: RecordedCall[] = [];
+  const reserved = new Set<string>();
   let sessions = 0;
   let recording = '';
+  let front: ForegroundAppInfo = { bundleId: SETTINGS_ID, name: 'Settings' };
   const unit = platform === 'ios' ? 'pt' : coordinates;
   const scale = { pt: 3, dp: 2.625, px: 1 }[unit];
   let devices = [deviceInfo(platform)];
@@ -77,13 +81,13 @@ export function createFakeDriver(platform: MobilePlatform = 'ios', coordinates: 
     doctor: () => ({ ok: true, checks: [] }),
     openSession: () => undefined,
     snapshot: () => SETTINGS_SNAPSHOT,
-    screenshot: () => ({ data: Buffer.alloc(0), width: 1170, height: 2532, scale, format: 'png' }),
+    screenshot: () => ({ data: Buffer.alloc(0), width: 1170, height: 2532, scale }),
     settle: () => ({ settled: false, waitedMs: 0, frames: 2 }),
     openApp: ({ bundleId }: { bundleId?: string }) => ({ bundleId: bundleId ?? SETTINGS_ID }),
     installApp: ({ bundleId }: { bundleId?: string }) => ({ bundleId: bundleId ?? 'com.example.app', system: false }),
     uninstallApp: () => true,
     listApps: () => [{ bundleId: SETTINGS_ID, name: 'Settings', system: true }],
-    foregroundApp: () => ({ bundleId: SETTINGS_ID, name: 'Settings' }),
+    foregroundApp: () => front,
     isLocked: () => false,
     readClipboard: () => '',
     setLocale: () => ({ previous: 'en-US' }),
@@ -99,6 +103,7 @@ export function createFakeDriver(platform: MobilePlatform = 'ios', coordinates: 
     try {
       await Promise.resolve();
       const value = (await responders.get(method)?.(args, call, device ?? '')) ?? null;
+      if (method === 'openApp') front = value as ForegroundAppInfo;
       return { ok: true, value: method === 'snapshot' ? shown(value as ScreenFixture) : value };
     } catch (cause) {
       const failure = cause instanceof Refusal ? cause.failure : new Refusal('ENGINE_FAILURE', (cause as Error).message).failure;
@@ -126,6 +131,16 @@ export function createFakeDriver(platform: MobilePlatform = 'ios', coordinates: 
       listDevices: (on, call) => answer('listDevices', on, call),
       bootDevice: (on, id, call) => answer('bootDevice', [on, id], call),
       doctor: (on, id, call) => answer('doctor', [on, id], call),
+      reserveDevice: async (_on, id, bootedFrom, call) => {
+        await responders.get('reserveDevice')?.(id, call, id);
+        if (reserved.has(id)) return { ok: false, error: held(id).failure };
+        reserved.add(id);
+        if (bootedFrom !== null) reserved.delete(bootedFrom);
+        return { ok: true, value: null };
+      },
+      releaseDevice: (_on, id) => {
+        reserved.delete(id);
+      },
       openSession: async (config: DeviceSessionConfig, call) => {
         const opened = await answer('openSession', config, call, config.deviceId);
         if (!opened.ok) return opened;
@@ -135,6 +150,10 @@ export function createFakeDriver(platform: MobilePlatform = 'ios', coordinates: 
       },
     },
     calls,
+    reserved,
+    holdElsewhere: (...ids) => {
+      for (const id of ids) reserved.add(id);
+    },
     respond: (method, responder) => {
       responders.set(method, responder);
     },

@@ -2,7 +2,6 @@
 
 use super::devicectl::{self, Phone};
 use super::signing::{Keys, Profile, Signing, ThisMac};
-use super::simctl;
 use super::tool;
 use crate::call::Call;
 use crate::types::*;
@@ -11,11 +10,11 @@ use std::time::SystemTime;
 const RENEW_DAYS: u64 = 14;
 
 fn check_of(name: &str, status: DoctorStatus, detail: impl Into<String>, hint: Option<&str>) -> DoctorCheck {
-    DoctorCheck { name: name.into(), status, detail: detail.into(), hint: hint.map(Into::into) }
+    DoctorCheck { name: name.into(), status, detail: detail.into(), hint: hint.map(Into::into), on_device: false }
 }
 
 fn problem(name: &str, failure: DriverFailure) -> DoctorCheck {
-    DoctorCheck { name: name.into(), status: DoctorStatus::Fail, detail: failure.message, hint: failure.hint }
+    DoctorCheck { name: name.into(), status: DoctorStatus::Fail, detail: failure.message, hint: failure.hint, on_device: false }
 }
 
 pub fn check(device_id: Option<&str>, call: &Call) -> Outcome<Vec<DoctorCheck>> {
@@ -25,13 +24,6 @@ pub fn check(device_id: Option<&str>, call: &Call) -> Outcome<Vec<DoctorCheck>> 
         // Nothing below can be asked without it.
         Err(failure) => return Ok(vec![problem("Xcode", failure)]),
     }
-    let named_phone = match device_id {
-        Some(id) if crate::ios_sim::is_simulator(id) => {
-            checks.push(simulator(id, call)?);
-            return Ok(checks);
-        }
-        named => named,
-    };
     match devicectl::list(call) {
         Ok(phones) => {
             checks.push(check_of(
@@ -40,40 +32,31 @@ pub fn check(device_id: Option<&str>, call: &Call) -> Outcome<Vec<DoctorCheck>> 
                 format!("{} of {} known devices can be reached", phones.iter().filter(|phone| phone.reachable()).count(), phones.len()),
                 None,
             ));
-            checks.push(signing(named_phone, &ThisMac(call)));
+            checks.push(DoctorCheck { on_device: device_id.is_some(), ..signing(device_id, &ThisMac(call)) });
             // It tells of a keychain that was not read in time as of one with no team in it.
             call.check()?;
-            match named_phone {
+            match device_id {
                 Some(udid) => match phones.iter().find(|phone| phone.udid.eq_ignore_ascii_case(udid)) {
-                    Some(phone) => checks.extend(state_of(phone, call)?),
-                    None => checks.push(check_of(
-                        "device",
-                        DoctorStatus::Fail,
-                        format!("this Mac knows no iPhone or iPad {udid}"),
-                        Some("connect it with a cable and trust this Mac"),
-                    )),
+                    Some(phone) => checks.extend(state_of(phone, call)?.into_iter().map(DoctorCheck::on_device)),
+                    None => checks.push(
+                        check_of(
+                            "device",
+                            DoctorStatus::Fail,
+                            format!("this Mac knows no iPhone or iPad {udid}"),
+                            Some("connect it with a cable and trust this Mac"),
+                        )
+                        .on_device(),
+                    ),
                 },
                 None => checks.extend(phones.iter().filter(|phone| phone.reachable()).filter_map(Phone::obstacle).map(|failure| warning("device", failure))),
             }
         }
         Err(failure) => {
             call.check()?;
-            checks.push(if named_phone.is_some() { problem("devicectl", failure) } else { warning("devicectl", failure) });
+            checks.push(if device_id.is_some() { problem("devicectl", failure) } else { warning("devicectl", failure) });
         }
     }
     Ok(checks)
-}
-
-fn simulator(udid: &str, call: &Call) -> Outcome<DoctorCheck> {
-    let device = match simctl::find(udid, call) {
-        Ok(device) => device,
-        Err(failure) => return call.check().map(|()| problem("simulator", failure)),
-    };
-    if device.booted {
-        return Ok(check_of("simulator", DoctorStatus::Pass, format!("{} is booted", device.name), None));
-    }
-    let hint = format!("boot it: xcrun simctl boot {udid}");
-    Ok(check_of("simulator", DoctorStatus::Warn, format!("{} is not booted", device.name), Some(&hint)))
 }
 
 /// A phone that nobody asked about does not fail the machine.

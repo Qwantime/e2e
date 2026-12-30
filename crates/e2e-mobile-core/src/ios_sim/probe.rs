@@ -9,12 +9,12 @@ use super::tree;
 use crate::call::Call;
 use crate::ios_xctest::developer_dir;
 use crate::types::*;
-use objc2::{class, msg_send, sel};
+use objc2::sel;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn check(name: &str, status: DoctorStatus, detail: impl Into<String>) -> DoctorCheck {
-    DoctorCheck { name: name.into(), status, detail: detail.into(), hint: None }
+    DoctorCheck { name: name.into(), status, detail: detail.into(), hint: None, on_device: false }
 }
 
 fn from_failure(name: &str, failure: DriverFailure) -> DoctorCheck {
@@ -22,10 +22,7 @@ fn from_failure(name: &str, failure: DriverFailure) -> DoctorCheck {
 }
 
 fn plist_text(path: &Path, key: &str) -> Option<String> {
-    guarded(|| {
-        let info: Option<Id> = unsafe { msg_send![class!(NSDictionary), dictionaryWithContentsOfURL: &*file_url(&path.to_string_lossy())] };
-        entry_text(as_dict(info.as_deref()?)?, key)
-    })
+    guarded(|| entry_text(as_dict(&*read_plist(path)?)?, key))
 }
 
 pub fn run(device_id: Option<&str>, call: &Call) -> Outcome<Vec<DoctorCheck>> {
@@ -50,10 +47,12 @@ pub fn run(device_id: Option<&str>, call: &Call) -> Outcome<Vec<DoctorCheck>> {
         Err(failure) => checks.push(from_failure("Simulators", failure)),
     }
     if let Some(id) = device_id {
+        let mut found = Vec::new();
         match simulators.find(id) {
-            Ok(device) => device_checks(&device, call, &mut checks)?,
-            Err(failure) => checks.push(from_failure("Device", failure)),
+            Ok(device) => device_checks(&device, call, &mut found)?,
+            Err(failure) => found.push(from_failure("Device", failure)),
         }
+        checks.extend(found.into_iter().map(DoctorCheck::on_device));
     }
     Ok(checks)
 }
@@ -119,7 +118,7 @@ fn device_checks(device: &Device, call: &Call, checks: &mut Vec<DoctorCheck>) ->
         let call = step();
         Accessibility::connect(device).and_then(|mut accessibility| {
             let app = accessibility.front(&call)?;
-            let elements = accessibility.elements(&app, None, &call)?.ok_or_else(|| DriverFailure::engine("the app in front did not answer"))?;
+            let elements = accessibility.elements(&app, &call)?.ok_or_else(|| DriverFailure::engine("the app in front did not answer"))?;
             let root = elements.list.first().map_or("nothing", |root| tree::name(root.kind));
             Ok(format!("read {} elements under {root} {}", elements.list.len(), timed(started)))
         })
