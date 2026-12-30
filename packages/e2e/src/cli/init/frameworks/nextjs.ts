@@ -8,7 +8,7 @@ const BUILD_SCRIPT = 'build';
 const START_SCRIPT = 'start';
 const PORT_FLAGS = new Set(['--port', '-p']);
 const HTTPS_FLAG = '--experimental-https';
-const NPX_YES = new Set(['--yes', '-y']);
+const RUNNER_FLAGS = new Set(['--yes', '-y', '--']);
 const NEXT_BINARY = /(?:^|\/)next(?:@.+|\.cmd)?$/u;
 const PART = /"([^"]*)"|'([^']*)'|[^"']+/gu;
 const COMMAND = /(?:"[^"]*"|'[^']*'|[^"'&|;])+/gu;
@@ -23,8 +23,8 @@ export const nextjs: Framework = {
       return { kind: 'unsupported', framework: NAME, docs: DOCS, reason: `package.json has no ${DEV_SCRIPT} script` };
     }
     const https = httpsCommand(dev);
-    const manualDevUrl = https === undefined ? undefined : `https://localhost:${fixedPort(portSetting(https) ?? '') ?? DEFAULT_PORT}`;
-    const port = scriptPort(dev);
+    const port = https === undefined ? scriptPort(dev) : commandPort(https);
+    const manualDevUrl = https === undefined ? undefined : `https://localhost:${port ?? DEFAULT_PORT}`;
     const start = scripts[START_SCRIPT];
     const production = port !== undefined && scripts[BUILD_SCRIPT] !== undefined && start !== undefined && scriptPort(start) === port;
     if (manualDevUrl !== undefined && !production) {
@@ -67,10 +67,10 @@ function nestedCommands(script: string): string[][] {
     for (const [part, double, single] of command.matchAll(PART)) {
       const quoted = double ?? single;
       const spaced = quoted !== undefined && /\s/u.test(quoted);
-      if (spaced && launchesQuotedText(words(outer).filter((word) => !NPX_YES.has(word)))) nested.push(quoted);
+      if (spaced && launchesQuotedText(words(outer).filter((word) => !RUNNER_FLAGS.has(word)))) nested.push(quoted);
       outer += spaced ? ' ' : quoted ?? part;
     }
-    const own = words(outer);
+    const own = words(outer.replace(/(?:^|\s)#.*$/u, ''));
     if (own[0] === 'echo' || own[0] === 'printf') return [];
     const port = own.filter((word) => word.startsWith('PORT='));
     return [...nested.flatMap(nestedCommands).map((inner) => [...inner, ...port]), own];
@@ -97,6 +97,10 @@ function scriptPort(script: string): number | undefined {
   const commands = commandsOf(script);
   const server = commands.findIndex((command) => command.includes('next'));
   if (server !== -1 && commands.some((command, index) => index !== server && portSetting(command) !== undefined)) return undefined;
-  const value = portSetting(server === -1 ? commands.flat() : commands[server] ?? []);
+  return commandPort(server === -1 ? commands.flat() : commands[server] ?? []);
+}
+
+function commandPort(command: readonly string[]): number | undefined {
+  const value = portSetting(command);
   return value === undefined ? DEFAULT_PORT : fixedPort(value);
 }

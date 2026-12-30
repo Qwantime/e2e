@@ -2063,6 +2063,7 @@ export default defineConfig({`);
       expect(config).toContain("app: server({ executable: 'npm', args: ['run', 'start'], port: 3100, host: 'localhost', autoStart: false })");
       expect(config).not.toContain("args: ['run', 'dev']");
       expect(config).toContain("web({ app: ci ? { service: 'app' } : { url: process.env.APP_URL ?? 'https://localhost:3100' } })");
+      expect(config).toContain("appIdentity: 'service:app'");
       expect(read('.github/workflows/e2e.yml')).toContain('npm run build');
       expect(output()).not.toContain('Nothing starts the app in CI');
       expect(output()).toContain('Next: npm install, then APP_URL=https://localhost:3100 npm run test:e2e');
@@ -2071,9 +2072,10 @@ export default defineConfig({`);
     it('leaves HTTPS development manual without matching production scripts', async () => {
       nextApp({ dev: 'next dev -p 3100 --experimental-https', build: 'next build', start: 'next start' });
       expect((await init(dir, { yes: true, ci: 'github-actions' })).exitCode).toBe(0);
-      expect(read('e2e.config.ts')).toContain("engine: web({ app: { url: process.env.APP_URL ?? 'http://localhost:3000' } }),");
+      expect(read('e2e.config.ts')).toContain("engine: web({ app: { url: process.env.APP_URL ?? 'https://localhost:3100' } }),");
       expect(read('.github/workflows/e2e.yml')).not.toContain('npm run build');
-      expect(output()).toContain('Nothing starts the app in CI');
+      expect(read('e2e.config.ts')).not.toContain('server(');
+      expect(output()).toContain('Nothing starts the app in CI: start it before the tests and set APP_URL');
       expect(output()).toContain('Found Next.js, but the dev script serves the app over HTTPS; start it yourself and set APP_URL to its https:// URL, see https://e2e.com/docs/frameworks/nextjs');
     });
 

@@ -35,6 +35,7 @@ describe('detectFramework', () => {
     ['PORT=4100 next dev --port 4200', 4200],
     ['concurrently "next dev -p 4300" "tsc --watch"', 4300],
     ['next dev -p 4400 && echo ready', 4400],
+    ['next dev -p 3100 # --experimental-https', 3100],
     ['node scripts/preflight.js && next dev --port 4500', 4500],
     ['concurrently -n "web,api" "next dev -p 4600" "node scripts/next-api.js --experimental-https"', 4600],
     ['next dev -p 4700 --experimental-https-key ./key.pem --experimental-https-cert ./cert.pem', 4700],
@@ -83,6 +84,7 @@ describe('detectFramework', () => {
     ['npx next@latest dev -p 3100 --experimental-https', 3100],
     ["PORT=3100 NODE_OPTIONS='--inspect' next dev --experimental-https", 3100],
     ['next dev -p $PORT --experimental-https', 3000],
+    ['npm exec -- concurrently "next dev -p 3100 --experimental-https" "tsc --watch"', 3100],
     ['npx --yes concurrently "next dev -p 3100 --experimental-https" "tsc --watch"', 3100],
     ['PORT=3100 concurrently "next dev --experimental-https" "tsc --watch"', 3100],
     ['PORT=4000 concurrently "PORT=3100 next dev --experimental-https" "tsc --watch"', 3100],
@@ -107,6 +109,8 @@ describe('detectFramework', () => {
     const production = (scripts: Record<string, string>) =>
       (detectIn({ dependencies: { next: '*' }, scripts }) as { production?: unknown }).production;
     expect(production({ dev: 'next dev -p 3100', build: 'next build', start: 'next start -p 3100' })).toEqual({ build: 'build', start: 'start' });
+    expect(production({ dev: 'concurrently "json-server --port 4000 db.json" "next dev -p 3100 --experimental-https"', build: 'next build', start: 'next start -p 3100' })).toEqual({ build: 'build', start: 'start' });
+    expect(production({ dev: 'next dev -p $PORT --experimental-https', build: 'next build', start: 'next start' })).toBeUndefined();
     expect(production({ dev: 'next dev -p 3100', build: 'next build', start: 'next start' })).toBeUndefined();
     expect(production({ dev: 'next dev', build: 'next build', start: 'next start -p $PORT' })).toBeUndefined();
     expect(production({ dev: 'next dev', start: 'next start' })).toBeUndefined();

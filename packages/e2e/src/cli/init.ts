@@ -247,6 +247,7 @@ export async function init(root: string, options: InitOptions = {}): Promise<Ini
       existingConfigText,
       newTargets: engines.map((id) => getEnginePreset(id).platform).map((platform) => ({ name: platform, platform })),
       newStartsApp: scaffold?.startsApp === true,
+      manualUrl: devUrl,
       webBuild: existingConfigText === undefined ? app?.production?.build : servedBuild(manifest, existingConfigText),
       dependsOn: (name) => declaresDependency(manifest, name),
     });
@@ -459,7 +460,8 @@ function planProjectFiles(
       return undefined;
     }
   }
-  const scaffold = newEngines === undefined ? undefined : createScaffold(newEngines, model, app === undefined ? undefined : { app, manager }, observability);
+  const manualUrl = framework?.kind === 'unsupported' ? framework.url : undefined;
+  const scaffold = newEngines === undefined ? undefined : createScaffold(newEngines, model, app === undefined ? undefined : { app, manager }, observability, manualUrl);
   const plannedFixture: PlannedFile | undefined = scaffold === undefined
     ? undefined
     : { relative: fixtureRelative, content: scaffold.fixture, existing: false };
@@ -495,7 +497,7 @@ function planProjectFiles(
     ...newTests.map((test) => ({ ...test, existing: false })),
   ];
   const localUrl = isCiMode(process.env) ? undefined : app?.manualDevUrl;
-  const devUrl = framework?.kind === 'unsupported' ? framework.url : localUrl;
+  const devUrl = manualUrl ?? localUrl;
   return { files, manifest, app, devUrl, scaffold, existingConfigText };
 }
 
@@ -712,6 +714,7 @@ async function writePipeline(input: {
   readonly existingConfigText: string | undefined;
   readonly newTargets: readonly CiTarget[];
   readonly newStartsApp: boolean;
+  readonly manualUrl: string | undefined;
   readonly webBuild: string | undefined;
   readonly dependsOn: (name: string) => boolean;
 }): Promise<void> {
@@ -773,7 +776,10 @@ async function writePipeline(input: {
     clack.log.warn(`The model endpoint is on this machine, so agent steps fail in CI; point it at a server the runner can reach, see ${DOCS_URL}/ci#model-credentials`);
   }
   if (jobs.web !== undefined && !workflow.startsApp) {
-    clack.log.warn(`Nothing starts the app in CI: declare it as a server() service in e2e.config.ts so the runner starts it, see ${DOCS_URL}/web#starting-your-app`);
+    const advice = input.manualUrl === undefined
+      ? `declare it as a server() service in e2e.config.ts so the runner starts it, see ${DOCS_URL}/web#starting-your-app`
+      : 'start it before the tests and set APP_URL to its HTTPS address';
+    clack.log.warn(`Nothing starts the app in CI: ${advice}`);
   }
 }
 
