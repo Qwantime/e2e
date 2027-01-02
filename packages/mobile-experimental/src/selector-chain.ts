@@ -325,7 +325,7 @@ function kinds(names: Readonly<Record<string, readonly string[]>>): ReadonlyMap<
 }
 
 const DESCRIBED_KINDS: ReadonlyMap<string, string> = kinds({
-  link: ['link'],
+  link: ['link', 'link visited'],
   alert: ['alert'],
   checkbox: ['checkbox'],
   combobox: ['combo box'],
