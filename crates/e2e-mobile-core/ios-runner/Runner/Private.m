@@ -58,6 +58,9 @@ const NSInteger E2EFailureMissing = 3;
 - (uint64_t)traits;
 - (instancetype)initWithUniformTypeIdentifier:(NSString *)type compressionQuality:(double)quality;
 - (id)screenshotWithEncoding:(id)encoding options:(NSUInteger)options;
+- (NSInteger)displayID;
+- (instancetype)initWithScreenID:(NSInteger)screen rect:(CGRect)rect encoding:(id)encoding;
+- (void)requestScreenshotWithRequest:(id)request withReply:(void (^)(id _Nullable image, NSError *_Nullable error))reply;
 - (id)internalImage;
 - (NSData *)data;
 @end
@@ -456,6 +459,25 @@ static BOOL Find(CGPoint point, NSDate *deadline, id _Nullable *_Nonnull found) 
   }, error)) return nil;
   if (!data && error) *error = Failed(1, @"the screen could not be captured");
   return data;
+}
+
++ (nullable NSData *)frame:(double)quality within:(NSTimeInterval)seconds {
+  Class daemon = NSClassFromString(@"XCTRunnerDaemonSession"), wanted = NSClassFromString(@"XCTScreenshotRequest");
+  __block NSData *data = nil;
+  __block BOOL late = NO;
+  if (!NSThread.isMainThread && Has(daemon, @[@"sharedSession", @"requestScreenshotWithRequest:withReply:"])
+      && Has(wanted, @[@"initWithScreenID:rect:encoding:"]) && Has(XCUIScreen.class, @[@"displayID"])) {
+    Reach(^{
+      id session = [daemon sharedSession];
+      id encoding = [[NSClassFromString(@"XCTImageEncoding") alloc] initWithUniformTypeIdentifier:@"public.jpeg" compressionQuality:quality];
+      id request = encoding ? [[wanted alloc] initWithScreenID:[(id)XCUIScreen.mainScreen displayID] rect:CGRectNull encoding:encoding] : nil;
+      if (!session || !request) return;
+      data = [Answer(seconds, &late, ^(void (^reply)(id)) {
+        [session requestScreenshotWithRequest:request withReply:^(id image, NSError *failure) { reply(failure ? nil : image); }];
+      }) data];
+    }, nil);
+  }
+  return data || late ? data : [self screenshot:@"public.jpeg" quality:quality error:nil];
 }
 
 @end
