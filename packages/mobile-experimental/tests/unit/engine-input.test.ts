@@ -1418,6 +1418,46 @@ describe('deterministic actions', () => {
     expect(iosSentAt - iosAt).toBe(0);
   });
 
+  it.each([
+    { osVersion: '16', expectsSettle: true, expectedWaitMs: 400 },
+    { osVersion: '13', expectsSettle: false, expectedWaitMs: 500 },
+  ])('queries settle inside the final 100 ms of a default Android transition only on Android 14+ (osVersion=$osVersion)', async ({ osVersion, expectsSettle, expectedWaitMs }) => {
+    const h = harness({ platform: 'android', transition: 500 });
+    h.fake.list({ id: 'emulator-5554', name: 'Pixel 9', osVersion });
+    await openHandle(h);
+    await sleep(600);
+    let sentAt = 0;
+    h.fake.respond('settle', () => ({ settled: true }));
+    h.fake.respond('back', () => {
+      sentAt = Date.now();
+    });
+
+    await h.handle.perform!((await observed(h, 'About')).ref, { kind: 'tap' }, test());
+    const tappedAt = Date.now();
+    const before = h.fake.calls.length;
+    await h.handle.back!(test());
+
+    expect(sentAt - tappedAt).toBe(expectedWaitMs);
+    expect(h.fake.of('settle', before)).toHaveLength(expectsSettle ? 1 : 0);
+  });
+
+  it('keeps steadied() polling budget intact on Android 14+ when remaining steady window is below quietMs', async () => {
+    const h = harness({ platform: 'android', transition: 0 });
+    h.fake.list({ id: 'emulator-5554', name: 'Pixel 9', osVersion: '16' });
+    await openHandle(h);
+    h.fake.respond('settle', async ({ timeoutMs }: { timeoutMs: number }) => {
+      await sleep(timeoutMs);
+      return { settled: false };
+    });
+    await h.handle.perform!((await observed(h, 'About')).ref, { kind: 'swipe', direction: 'up', distance: 0.4, durationMs: 300 }, test());
+    const target = await observed(h, 'About');
+    await sleep(1_900);
+    const before = h.fake.calls.length;
+    await h.handle.perform!(target.ref, { kind: 'tap' }, { ...test(), timeoutMs: 120 });
+    expect(h.fake.of('settle', before)).toHaveLength(0);
+    expect(h.fake.of('tap', before)).toHaveLength(1);
+  });
+
   it('reads the screen again before acting at once when the only read since the last action started right after it, however long it took', async () => {
     const h = harness({ transition: 500 });
     await openHandle(h);
