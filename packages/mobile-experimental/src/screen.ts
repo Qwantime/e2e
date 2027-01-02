@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { LocatorExpression, SemanticNode, ViewportSize } from '@e2e-dev/core/engine';
 import { keyboardShownIn, typesIntoNode } from './keyboard.ts';
-import { isScrolledAway, isWithin, keyboardBand, mayTakeText, menuTriggerOf, projectSnapshot, rectOf, type ProjectedNode, type ProjectedSnapshot } from './nodes.ts';
+import { isScrolledAway, isScrolledOut, isWithin, keyboardBand, mayTakeText, menuTriggerOf, projectSnapshot, rectOf, type ProjectedNode, type ProjectedSnapshot } from './nodes.ts';
 import { obj } from './objects.ts';
-import { centreOf, contains, sameRect } from './support.ts';
+import { clipTo } from './scroll-to.ts';
+import { centreOf, contains, sameRect, startsGesture } from './support.ts';
 import type { NodeTarget, Point, RawSnapshot, Rect } from './wire.ts';
 
 export interface Capture {
@@ -20,14 +21,16 @@ export interface ScreenRead {
   readonly action: number;
   readonly complete: boolean;
   readonly layout: string;
-  readonly stage: Stage | undefined;
+  readonly cast: string;
   readonly keyboardVisible: boolean;
   readonly keyboardTop: number | undefined;
+  readonly gestureTop: number | undefined;
 }
 
 export interface Screen extends ProjectedSnapshot {
   readonly capture: Capture;
   readonly read: ScreenRead;
+  readonly stage: Stage | undefined;
   readonly keyboard: Rect | undefined;
 }
 
@@ -42,15 +45,16 @@ export function readScreen(capture: Capture, mintId: () => string): Screen {
     ...projection,
     capture,
     keyboard,
+    stage: stageOf(raw),
     read: {
       startedAt,
       durationMs,
       action,
       complete: !raw.truncated,
-      layout: layoutOf(projection.index),
-      stage: stageOf(raw),
+      ...layoutOf(projection.index),
       keyboardVisible: keyboardShownIn(raw) === true,
       keyboardTop: drawn?.y,
+      gestureTop: raw.gestureTop,
     },
   };
 }
@@ -64,9 +68,12 @@ const CONTROLLER_HOLDER = 'UIViewControllerWrapperView';
 export interface Stage {
   readonly controllers: string;
   readonly windows: string;
+  readonly modals: string;
   readonly presented: boolean;
   readonly changing: boolean;
   readonly views?: ReadonlyMap<number, Rect>;
+  readonly scrollers?: ReadonlyMap<number, Rect>;
+  readonly inScrollers?: ReadonlyMap<number, number>;
 }
 
 export type StageChange = 'nothing' | 'screen' | 'unknown';
@@ -78,34 +85,108 @@ const KEPT_SHARE = 2 / 3;
 const COVERING_WIDTH = 0.9;
 
 const COVERING_HEIGHT = 0.4;
+const BOX_MIN = 12;
+const BOX_MAX = 48;
+const PLAIN_VIEW_ROLES: ReadonlySet<string | undefined> = new Set(['other', 'group']);
 
-export function stageChange(before: Stage | undefined, now: Stage | undefined, viewport: ViewportSize): StageChange {
+export function stageChange(before: Stage | undefined, now: Stage | undefined, viewport: ViewportSize, afterGesture = false): StageChange {
   if (before === undefined || now === undefined || before.windows !== now.windows) return 'unknown';
-  if (before.views !== undefined && now.views !== undefined) return keepsViews(before.views, now.views, viewport) ? 'nothing' : 'unknown';
-  return now.presented || now.controllers !== before.controllers ? 'screen' : 'nothing';
+  if (before.views !== undefined && now.views !== undefined) return keepsViews(before, before.views, now, now.views, viewport, afterGesture) ? 'nothing' : 'unknown';
+  const modalChanged = afterGesture ? now.modals !== before.modals : now.presented;
+  return modalChanged || now.controllers !== before.controllers ? 'screen' : 'nothing';
 }
 
-function keepsViews(before: ReadonlyMap<number, Rect>, now: ReadonlyMap<number, Rect>, { width, height }: ViewportSize): boolean {
-  let kept = 0;
-  for (const [view, rect] of now) {
-    const was = before.get(view);
-    if (was !== undefined) kept += 1;
-    const moved = was === undefined || was.x !== rect.x || was.y !== rect.y;
-    if (moved && rect.width >= width * COVERING_WIDTH && rect.height >= height * COVERING_HEIGHT) return false;
+function insideStationary(view: number, inScrollers: ReadonlyMap<number, number> | undefined, stationary: ReadonlySet<number>): boolean {
+  if (inScrollers === undefined) return false;
+  let parent = inScrollers.get(view);
+  let steps = inScrollers.size;
+  while (parent !== undefined && steps > 0) {
+    if (stationary.has(parent)) return true;
+    parent = inScrollers.get(parent);
+    steps -= 1;
   }
-  return kept >= before.size * KEPT_SHARE;
+  return false;
+}
+
+function keepsViews(
+  before: Stage,
+  beforeViews: ReadonlyMap<number, Rect>,
+  now: Stage,
+  nowViews: ReadonlyMap<number, Rect>,
+  { width, height }: ViewportSize,
+  afterGesture: boolean,
+): boolean {
+  let stationary: Set<number> | undefined;
+  if (afterGesture && before.scrollers !== undefined && now.scrollers !== undefined) {
+    for (const [view, rect] of now.scrollers) {
+      const was = before.scrollers.get(view);
+      if (was !== undefined && sameRect(was, rect)) {
+        stationary ??= new Set();
+        stationary.add(view);
+      }
+    }
+  }
+  let beforeOutside = 0;
+  if (stationary !== undefined) {
+    for (const view of beforeViews.keys()) {
+      if (!insideStationary(view, before.inScrollers, stationary)) beforeOutside += 1;
+    }
+  }
+  const coversRect = (r: Rect): boolean => r.width >= width * COVERING_WIDTH && r.height >= height * COVERING_HEIGHT;
+  let allKept = 0;
+  let outsideKept = 0;
+  for (const [view, rect] of nowViews) {
+    const insideNow = stationary !== undefined && insideStationary(view, now.inScrollers, stationary);
+    const was = beforeViews.get(view);
+    if (was !== undefined) {
+      allKept += 1;
+      if (!insideNow && stationary !== undefined && !insideStationary(view, before.inScrollers, stationary)) outsideKept += 1;
+    }
+    const moved = was === undefined || was.x !== rect.x || was.y !== rect.y;
+    if (coversRect(rect) && (insideNow ? was === undefined || !coversRect(was) : moved)) return false;
+  }
+  if (allKept >= beforeViews.size * KEPT_SHARE) return true;
+  return stationary !== undefined && beforeOutside > 0 && outsideKept >= beforeOutside * KEPT_SHARE;
 }
 
 function androidStage({ nodes, keyboard }: RawSnapshot): Stage | undefined {
   const views = new Map<number, Rect>();
+  const scrollers = new Map<number, Rect>();
+  const inScrollers = new Map<number, number>();
+  const openScrollers: { readonly depth: number; readonly viewId: number }[] = [];
+  const openPagers: number[] = [];
   const windows = new Set<string>();
-  for (const { viewId, windowId, onKeyboard, invisible, bundleId, rect } of nodes) {
+  for (const { depth, role, viewId, windowId, onKeyboard, invisible, bundleId, scrollable, rect } of nodes) {
+    while ((openScrollers.at(-1)?.depth ?? -1) >= depth) openScrollers.pop();
+    while ((openPagers.at(-1) ?? -1) >= depth) openPagers.pop();
     if (onKeyboard) continue;
     if (windowId !== undefined) windows.add(windowId);
-    if (viewId !== undefined && !invisible && bundleId !== ANDROID_SYSTEM_UI) views.set(viewId, rect);
+    if (viewId !== undefined && !invisible && bundleId !== ANDROID_SYSTEM_UI) {
+      views.set(viewId, rect);
+      const pagerDepth = openPagers.at(-1);
+      const enclosing = openScrollers.at(-1);
+      const activeScroller = enclosing !== undefined && (pagerDepth === undefined || enclosing.depth > pagerDepth) ? enclosing : undefined;
+      if (activeScroller === undefined) inScrollers.delete(viewId);
+      else if (!openScrollers.some((ancestor) => ancestor.viewId === viewId)) inScrollers.set(viewId, activeScroller.viewId);
+      if (role.includes('ViewPager')) {
+        openPagers.push(depth);
+      } else if (scrollable && !(pagerDepth !== undefined && depth === pagerDepth + 1 && role.includes('RecyclerView'))) {
+        scrollers.set(viewId, rect);
+        openScrollers.push({ depth, viewId });
+      }
+    }
   }
   if (views.size === 0) return undefined;
-  return { controllers: '', windows: [keyboard.state, ...windows].join(' '), presented: false, changing: false, views };
+  return {
+    controllers: '',
+    windows: [keyboard.state, ...windows].join(' '),
+    modals: '',
+    presented: false,
+    changing: false,
+    views,
+    ...(scrollers.size > 0 ? { scrollers } : {}),
+    ...(inScrollers.size > 0 ? { inScrollers } : {}),
+  };
 }
 
 function stageOf(raw: RawSnapshot): Stage | undefined {
@@ -115,63 +196,125 @@ function stageOf(raw: RawSnapshot): Stage | undefined {
 function iosStage({ nodes }: RawSnapshot): Stage | undefined {
   const controllers: string[] = [];
   const windows: string[] = [];
-  const open: { readonly depth: number; readonly holdsControllers: boolean; children: number }[] = [];
+  const open: { readonly depth: number; readonly holdsControllers: boolean; readonly modalAt?: number; children: number }[] = [];
+  const modals: string[] = [];
+  const finishOpen = (minDepth: number): void => {
+    while ((open.at(-1)?.depth ?? -1) >= minDepth) {
+      const closed = open.pop();
+      if (closed?.modalAt !== undefined && closed.children === 0) modals[closed.modalAt] += '\u0000empty';
+    }
+  };
   let identified = false;
-  let presented = false;
   let changing = false;
-  for (const { depth, role, subrole, windowId } of nodes) {
-    while ((open.at(-1)?.depth ?? -1) >= depth) open.pop();
+  for (const { depth, role, subrole, label, identifier, windowId, behind } of nodes) {
+    if (behind === true) break;
+    finishOpen(depth);
     const parent = open.at(-1);
     const isFirst = (parent?.children ?? 0) === 0;
     if (parent !== undefined) parent.children += 1;
     identified ||= windowId !== undefined;
-    presented ||= DIALOGS.has(role);
+    let modalAt: number | undefined;
+    if (DIALOGS.has(role)) modals.push([role, identifier ?? '', label ?? ''].join('\u0000'));
     if (windowId !== undefined && parent?.holdsControllers === true) {
       controllers.push(windowId);
       changing ||= !isFirst;
     } else if (role === 'Alert') {
-      presented = true;
+      modals.push([role, identifier ?? '', label ?? ''].join('\u0000'));
     } else if (role === 'Window' && !KEYBOARD_WINDOWS.has(subrole)) {
       windows.push(role);
-      presented ||= windows.length > 1;
+      if (windows.length > 1) modalAt = modals.push(role) - 1;
     } else if (windowId !== undefined) {
       if (isFirst) windows.push(windowId);
-      else presented = true;
+      else modalAt = modals.push(windowId) - 1;
     }
-    open.push({ depth, holdsControllers: subrole === CONTROLLER_HOLDER, children: 0 });
+    open.push({ depth, holdsControllers: subrole === CONTROLLER_HOLDER, ...(modalAt !== undefined ? { modalAt } : {}), children: 0 });
   }
-  return identified ? { controllers: controllers.join(' '), windows: windows.join(' '), presented, changing } : undefined;
+  finishOpen(0);
+  return identified ? { controllers: controllers.join(' '), windows: windows.join(' '), modals: modals.join('\n'), presented: modals.length > 0, changing } : undefined;
 }
 
-function layoutOf(index: readonly ProjectedNode[]): string {
-  const rects = index
-    .flatMap(({ onKeyboard, node: { role, testId, rect } }) => {
-      if (onKeyboard) return [];
+const footprints = new WeakMap<readonly ProjectedNode[], ReadonlyMap<string, string>>();
 
-      if (role === 'text') {
-        if (testId === undefined) return [];
+function footprintsOf(index: readonly ProjectedNode[]): ReadonlyMap<string, string> {
+  const known = footprints.get(index);
+  if (known !== undefined) return known;
 
-        return rect === undefined ? [`text ${testId}`] : [`text ${testId} ${Math.round(rect.x)},${Math.round(rect.y)}`];
-      }
+  const boxes = new Map<string, string>();
+  const seen = new Map<string, number>();
+  const print = (kind: string, box: string): void => {
+    const ordinal = seen.get(kind) ?? 0;
+    seen.set(kind, ordinal + 1);
+    boxes.set(`${kind}\u0000${ordinal}`, box);
+  };
+  for (const { onKeyboard, node: { role, testId, rect } } of index) {
+    if (onKeyboard) continue;
 
-      return rect === undefined
-        ? []
-        : [`${role ?? ''} ${testId ?? ''} ${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.width)},${Math.round(rect.height)}`];
-    })
-    .toSorted()
-    .join('\n');
-  return createHash('sha1').update(rects).digest('base64');
+    if (role === 'text') {
+      if (testId !== undefined) print(`text ${testId}`, rect === undefined ? '' : ` ${Math.round(rect.x)},${Math.round(rect.y)}`);
+    } else if (rect !== undefined) {
+      print(`${role ?? ''} ${testId ?? ''}`, ` ${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.width)},${Math.round(rect.height)}`);
+    }
+  }
+  footprints.set(index, boxes);
+  return boxes;
+}
+
+function kindOf(key: string): string {
+  return key.slice(0, key.indexOf('\u0000'));
+}
+
+function digest(lines: readonly string[]): string {
+  return createHash('sha1').update(lines.toSorted().join('\n')).digest('base64');
+}
+
+function layoutOf(index: readonly ProjectedNode[]): Pick<ScreenRead, 'layout' | 'cast'> {
+  const prints = [...footprintsOf(index)];
+  return { layout: digest(prints.map(([key, box]) => kindOf(key) + box)), cast: digest(prints.map(([key]) => kindOf(key))) };
+}
+
+function sameStage(before: Stage | undefined, now: Stage | undefined): boolean {
+  if (before === undefined || now === undefined) return before === now;
+  return before.windows === now.windows && before.controllers === now.controllers && before.presented === now.presented && !before.changing && !now.changing;
+}
+
+export function movedBetween(before: Screen, now: Screen): readonly string[] | undefined {
+  if (!before.read.complete || !now.read.complete || before.read.cast !== now.read.cast || !sameStage(before.stage, now.stage)) return undefined;
+  const was = footprintsOf(before.index);
+  const moved: string[] = [];
+  for (const [key, box] of footprintsOf(now.index)) {
+    if (was.get(key) !== box) moved.push(key);
+  }
+  return moved;
 }
 
 export interface Aim {
   readonly point: Point;
   readonly target: NodeTarget;
   readonly blocked: 'covered' | 'off screen' | 'scrolled away' | 'under the keyboard' | undefined;
+  readonly underAlert?: { readonly title: string | undefined };
+  readonly inGestureStrip?: true;
+  readonly cutOff?: true;
+}
+
+const IOS_SYSTEM = 'com.apple.springboard';
+
+export interface SystemAlert {
+  readonly entry: ProjectedNode;
+  readonly title: string | undefined;
+}
+
+export function systemAlert(index: readonly ProjectedNode[]): SystemAlert | undefined {
+  const entry = index.findLast((node) => node.app === IOS_SYSTEM && node.node.role === 'alert' && rectOf(node.raw) !== undefined);
+  if (entry === undefined) return undefined;
+  const title = [entry, ...index.filter((node) => isWithin(node, entry))].map((node) => node.node.name?.trim()).find((name) => name !== undefined && name !== '');
+  return { entry, title };
 }
 
 export interface NodeBinding {
   readonly id: string;
   readonly app: string | undefined;
+  readonly behind: boolean;
+  readonly scrolledOut: boolean;
   readonly node: SemanticNode;
   readonly aim: Aim | undefined;
   readonly controlAim: Aim | undefined;
@@ -186,6 +329,7 @@ export interface NodeBinding {
   readonly viewId: number | undefined;
   readonly read: ScreenRead;
   readonly locatedBy: LocatorExpression | undefined;
+  readonly byTestId: boolean;
 }
 
 function isInDialog(entry: ProjectedNode): boolean {
@@ -199,12 +343,17 @@ export function bindNode(entry: ProjectedNode, screen: Screen, locatedBy?: Locat
   const { children: _children, ...node } = entry.node;
   const place = lookalikesIn(screen.index).places.get(entry);
   const unnamed = unnamedIn(screen.index).places.get(entry);
-  const aim = aimAt(entry, screen);
+  const byTestId = locatedBy?.kind === 'query' && locatedBy.query.kind === 'testId' && named(entry, screen.index).length === 1;
+  const box = boxOf(entry, screen.index);
+  const content = hasOwnTestId(entry, screen.index) ? undefined : entry.content;
+  const aim = box === undefined ? aimAt(entry, screen, undefined, byTestId) : aimAt(box, screen, obj({ ...targetIdentity(entry), byIdentifier: byTestId || undefined, content }));
   const trigger = menuTriggerOf(entry, screen.index);
   const control = trigger ?? controlOf(entry, screen.index);
   return {
     id: entry.id,
     app: entry.app,
+    behind: entry.raw.behind === true,
+    scrolledOut: isScrolledOut(entry),
     node,
     aim,
     controlAim: control === entry ? aim : aimAt(control, screen, trigger === undefined ? undefined : targetIdentity(entry)),
@@ -219,29 +368,50 @@ export function bindNode(entry: ProjectedNode, screen: Screen, locatedBy?: Locat
     viewId: entry.raw.viewId,
     read: screen.read,
     locatedBy,
+    byTestId,
   };
+}
+
+export function shownOnScreen(node: SemanticNode, viewport: ViewportSize): SemanticNode {
+  const { rect } = node;
+  if (rect === undefined) return node;
+  const shown = clipTo(rect, viewport);
+  if (shown.width <= 0 || shown.height <= 0) return node;
+  return shown.x === rect.x && shown.y === rect.y ? { ...node, rect: shown } : { ...node, rect: shown, origin: { x: rect.x, y: rect.y } };
 }
 
 function targetIdentity({ raw: { role, identifier, label } }: ProjectedNode): Pick<NodeTarget, 'role' | 'identifier' | 'label'> {
   return obj({ role, identifier, label });
 }
 
-function aimAt(entry: ProjectedNode, { index, viewport, keyboard }: Screen, parent?: NodeTarget['parent']): Aim | undefined {
+function aimAt(entry: ProjectedNode, { index, viewport, keyboard, read: { gestureTop } }: Screen, parent?: NodeTarget['parent'], byIdentifier = false): Aim | undefined {
   const { raw } = entry;
   const rect = rectOf(raw);
   if (rect === undefined) return undefined;
-  const point = centreOf(rect);
+  const shown = clipTo(rect, viewport);
+  const point = centreOf(shown.width > 0 && shown.height > 0 ? shown : rect);
+  const blocked = blockedAt(point, entry, index, viewport, keyboard);
+  const alert = blocked === 'covered' ? systemAlert(index) : undefined;
+  const under = alert !== undefined && alert.entry !== entry && !isWithin(entry, alert.entry);
   return {
     point,
-    target: obj({ ...targetIdentity(entry), rect: { ...rect }, parent, bundleId: entry.app, content: hasOwnTestId(entry, index) ? undefined : entry.content }),
-    blocked: blockedAt(point, entry, index, viewport, keyboard),
+    target: obj({ ...targetIdentity(entry), rect: { ...rect }, parent, bundleId: entry.app, content: hasOwnTestId(entry, index) ? undefined : entry.content, byIdentifier: byIdentifier || undefined }),
+    blocked,
+    ...(under ? { underAlert: { title: alert.title } } : {}),
+    ...(blocked === 'covered' && !under && isScrolledAway(centreOf(rect), entry) ? { cutOff: true } : {}),
+    ...(blocked === 'covered' && raw.underGestures === true && startsGesture(point, gestureTop) ? { inGestureStrip: true } : {}),
   };
 }
 
 function blockedAt(point: Point, entry: ProjectedNode, index: readonly ProjectedNode[], viewport: ViewportSize, keyboard: Rect | undefined): Aim['blocked'] {
-  if (!contains({ x: 0, y: 0, ...viewport }, point)) return isScrolledAway(point, entry) ? 'scrolled away' : 'off screen';
+  const screen = { x: 0, y: 0, ...viewport };
+  const outside = (at: Point): Aim['blocked'] => (isScrolledAway(at, entry) ? 'scrolled away' : 'off screen');
+  if (!contains(screen, point)) return outside(point);
   const { raw } = entry;
   if (raw.hittable || !raw.enabled || raw.invisible) return undefined;
+  if (isScrolledOut(entry)) return 'scrolled away';
+  const centre = centreOf(raw.rect);
+  if (!contains(screen, centre)) return outside(centre);
   const position = lookalikesIn(index).places.get(entry)?.position ?? index.length;
   for (let at = position + 1; at < index.length; at += 1) {
     const inside = (index[at] as ProjectedNode).raw;
@@ -274,6 +444,23 @@ function controlOf(entry: ProjectedNode, index: readonly ProjectedNode[]): Proje
     }
   }
   return control;
+}
+
+function boxOf(entry: ProjectedNode, index: readonly ProjectedNode[]): ProjectedNode | undefined {
+  const row = rectOf(entry.raw);
+  if (entry.node.role !== 'checkbox' || row === undefined) return undefined;
+  const boxes = index.filter((candidate) => candidate.parent === entry && isBox(candidate, row));
+  return boxes.length === 1 ? boxes[0] : undefined;
+}
+
+function isBox({ raw, node }: ProjectedNode, row: Rect): boolean {
+  if (raw.invisible || node.name !== undefined || node.testId !== undefined) return false;
+  if (!PLAIN_VIEW_ROLES.has(node.role) || raw.touchable === true) return false;
+  const { x, width, height } = raw.rect;
+  const square = Math.abs(width - height) <= Math.max(width, height) / 4;
+  const small = Math.min(width, height) >= BOX_MIN && Math.max(width, height) <= BOX_MAX && width * 2 <= row.width;
+  const atAnEnd = x - row.x <= width || row.x + row.width - (x + width) <= width;
+  return square && small && atAnEnd;
 }
 
 export function sameInputPolicy(before: SemanticNode, after: SemanticNode): boolean {
@@ -346,13 +533,40 @@ function alikeButForContent(entry: NodeBinding, index: readonly ProjectedNode[])
 
 function alike(entry: NodeBinding, index: readonly ProjectedNode[]): readonly ProjectedNode[] {
   const same = lookalikesIn(index).groups.get(lookalikeKey(entry)) ?? [];
-  if (same.length > 0 || entry.node.testId === undefined || entry.unnamed.lookalikes !== 1) return same;
-  const now = alikeButForContent(entry, index);
+  if (same.length > 0 || entry.node.testId === undefined || (!entry.byTestId && entry.unnamed.lookalikes !== 1)) return same;
+  const now = entry.byTestId ? named(entry, index) : alikeButForContent(entry, index);
   return now.length === 1 ? now : same;
 }
 
-function named({ app, node }: NodeBinding, index: readonly ProjectedNode[]): ProjectedNode[] {
-  return index.filter((candidate) => candidate.app === app && candidate.node.role === node.role && candidate.node.testId === node.testId);
+function namedPart(value: string | undefined): string {
+  return value === undefined ? '-' : `+${value.length}:${value}`;
+}
+
+function namedKey({ app, node: { role, testId } }: Pick<ProjectedNode, 'app' | 'node'>): string {
+  return `${namedPart(app)}${namedPart(role)}${namedPart(testId)}`;
+}
+
+const namedByIndex = new WeakMap<readonly ProjectedNode[], ReadonlyMap<string, readonly ProjectedNode[]>>();
+
+function named(entry: Pick<ProjectedNode, 'app' | 'node'>, index: readonly ProjectedNode[]): readonly ProjectedNode[] {
+  if (entry.node.testId === undefined) {
+    return index.filter((candidate) => candidate.app === entry.app && candidate.node.role === entry.node.role && candidate.node.testId === undefined);
+  }
+  let groups = namedByIndex.get(index);
+  if (groups === undefined) {
+    const map = new Map<string, ProjectedNode[]>();
+    for (let at = 0; at < index.length; at += 1) {
+      const candidate = index[at]!;
+      if (candidate.node.testId === undefined) continue;
+      const key = namedKey(candidate);
+      const group = map.get(key);
+      if (group === undefined) map.set(key, [candidate]);
+      else group.push(candidate);
+    }
+    groups = map;
+    namedByIndex.set(index, groups);
+  }
+  return groups.get(namedKey(entry)) ?? [];
 }
 
 export function standsAlone(entry: NodeBinding, before: readonly ProjectedNode[]): boolean {

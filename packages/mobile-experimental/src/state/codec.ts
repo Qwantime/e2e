@@ -8,10 +8,56 @@ import { invalidState } from '../support.ts';
 const gunzipAsync = promisify(gunzipCb);
 const codecs = zlibCodecs();
 
+function isZeroBlock(buf: Buffer, offset: number): boolean {
+  for (let i = 0; i < 512; i += 1) {
+    if (buf[offset + i] !== 0) return false;
+  }
+  return true;
+}
+
+function parseTarSize(header: Buffer): number {
+  if ((header[124]! & 0x80) !== 0) {
+    let size = 0;
+    for (let i = 125; i < 136; i += 1) {
+      size = size * 256 + header[i]!;
+    }
+    return size;
+  }
+  const raw = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
+  if (raw === '') return 0;
+  if (!/^[0-7]+$/.test(raw)) return -1;
+  return Number.parseInt(raw, 8);
+}
+
+function assertCompleteTar(bytes: Buffer): void {
+  if (bytes.length === 0) return;
+  if (bytes.length < 1024 || bytes.length % 512 !== 0) {
+    throw invalidState('session state archive is invalid');
+  }
+  let offset = 0;
+  while (offset + 512 <= bytes.length) {
+    if (isZeroBlock(bytes, offset)) {
+      if (offset + 1024 <= bytes.length && isZeroBlock(bytes, offset + 512)) return;
+      throw invalidState('session state archive is invalid');
+    }
+    const size = parseTarSize(bytes.subarray(offset, offset + 512));
+    if (size < 0 || !Number.isSafeInteger(size)) {
+      throw invalidState('session state archive is invalid');
+    }
+    const next = offset + 512 + Math.ceil(size / 512) * 512;
+    if (next > bytes.length) {
+      throw invalidState('session state archive is invalid');
+    }
+    offset = next;
+  }
+  throw invalidState('session state archive is invalid');
+}
+
 export function assertRawTar(bytes: Buffer): void {
   if (codecs.some((codec) => codec.detect(bytes))) {
     throw invalidState('expected an uncompressed tar archive inside mobile session state');
   }
+  assertCompleteTar(bytes);
 }
 
 export const MOBILE_STATE_FORMAT = 'mobile-app-state';
@@ -44,20 +90,18 @@ export function isValidPlistName(value: string): boolean {
   return value.endsWith('.plist') && value.length > '.plist'.length && !value.includes('/') && isCleanSnapshotPath(value) && Buffer.byteLength(value) <= 255;
 }
 
-function isCleanSnapshotPath(relPath: string): boolean {
+export function isCleanSnapshotPath(relPath: string): boolean {
   if (relPath.length === 0 || relPath.includes('\0') || relPath.includes('\\') || relPath.startsWith('/')) return false;
   return !relPath.split('/').some((seg) => seg === '' || seg === '.' || seg === '..');
 }
 
-async function readStreamBounded(stream: ReadableStream<Uint8Array>, maxBytes: number, label: string): Promise<Buffer> {
+export async function readStreamBounded(stream: ReadableStream<Uint8Array>, maxBytes: number, limitMessage: string): Promise<Buffer> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   for await (const chunk of stream) {
     total += chunk.byteLength;
     if (total > maxBytes) {
-      throw new EngineError('ENGINE_FAILURE', `${label} exceeds the compressed session state limit`, {
-        retryable: false,
-      });
+      throw new EngineError('ENGINE_FAILURE', limitMessage, { retryable: false });
     }
     chunks.push(chunk);
   }
@@ -108,7 +152,7 @@ export async function packMobileStateBlob(
       },
     }))
     .pipeThrough(codecStream(createGzip(), true));
-  const gz = await readStreamBounded(stream, maxCompressed, 'mobile session state');
+  const gz = await readStreamBounded(stream, maxCompressed, 'mobile session state exceeds the compressed session state limit');
   return { data: new Blob([new Uint8Array(gz)], { type: 'application/gzip' }) };
 }
 
