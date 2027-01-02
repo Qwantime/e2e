@@ -7,7 +7,7 @@ use super::{AndroidSession, SETTLE_SLICE, confirm};
 use crate::call::Call;
 use crate::settle::{BOUNDS_GAP, BoundsTracker, GoingOn, Placement, Reach, Seen, covered, in_place, wait_until_in_place};
 use crate::types::*;
-use crate::typing::{CALLS_KEYBOARD, Kept, REACTED, REACTS, is_form_of, kept, may_call_keyboard};
+use crate::typing::{CALLS_KEYBOARD, Kept, REACTED, is_form_of, kept, may_call_keyboard};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
@@ -836,15 +836,24 @@ impl AndroidSession {
         self.device.start("dumpsys input_method | grep -m 1 -o 'mInputShown=true'", call)
     }
 
-    /// Goes back once, which closes the keyboard and nothing else while it is up. One that is on its way in would come up
-    /// after a look that found none, and take the next Back for itself.
+    /// Goes back once, which closes the keyboard and nothing else while it is up. If an autocomplete suggestion popup
+    /// consumed the first Back and `dumpsys input_method` confirms the IME is still shown, sends one more Back.
     pub(super) fn close_keyboard(&mut self, call: &Call) -> Outcome<()> {
         if !self.keyboard_shown(call)? && !self.keyboard_comes(call)? {
             return Ok(());
         }
         self.agent.key(keycode::BACK, 0, KeyGoal::Focus, call)?;
-        let missing = DriverFailure::engine(format!("{}: the keyboard is still up", call.label()));
-        confirm(call, KEYBOARD_CLOSES, POLL, missing, || Ok(!self.keyboard_shown(call)?))
+        if call.until(KEYBOARD_CLOSES, POLL, || Ok((!self.keyboard_shown(call)?).then_some(()))).map_err(DriverFailure::delivered)?.is_some() {
+            return Ok(());
+        }
+        let still_up =
+            self.ask_for_request(call).and_then(|mut asked| Ok(asked.wait_end(call)?.text().contains("mInputShown=true"))).map_err(DriverFailure::delivered)?;
+        if still_up {
+            self.agent.key(keycode::BACK, 0, KeyGoal::Focus, call).map_err(DriverFailure::delivered)?;
+            let missing = DriverFailure::engine(format!("{}: the keyboard is still up", call.label())).delivered();
+            return confirm(call, KEYBOARD_CLOSES, POLL, missing, || Ok(!self.keyboard_shown(call)?)).map_err(DriverFailure::delivered);
+        }
+        Err(DriverFailure::engine(format!("{}: the keyboard is still up", call.label())).delivered())
     }
 
     /// Waits for a keyboard that is on its way in, and answers whether it came. The last action may lead to a field that takes
@@ -857,8 +866,6 @@ impl AndroidSession {
             return Ok(false);
         }
         let acted = (!was_dismissed && self.typed_at != Some(self.changed_at)).then_some(self.changed_at);
-        // It is asked while the screen is looked at. Only a field that hides from accessibility needs it where none has the focus.
-        let asked = acted.map(|_| Ok((Instant::now(), self.ask_for_request(call)?))).transpose()?;
         let came = call.until(Duration::MAX, POLL, || {
             if self.keyboard_shown(call)? {
                 return Ok(Some(true));
@@ -875,14 +882,9 @@ impl AndroidSession {
         if came == Some(true) {
             return Ok(true);
         }
-        let requested = match asked {
-            Some((at, mut asked)) => {
-                let first = asked.wait_end(call)?.text().contains("mInputShown=true");
-                // A negative answer taken before a longer wait may predate a late autofocus request.
-                if first || at.elapsed() < REACTS { first } else { self.ask_for_request(call)?.wait_end(call)?.text().contains("mInputShown=true") }
-            }
-            None => self.ask_for_request(call)?.wait_end(call)?.text().contains("mInputShown=true"),
-        };
+        // Check `dumpsys input_method` once after the poll loop so late autofocus requests on pushed screens are seen
+        // without double-running `dumpsys` on slower devices.
+        let requested = self.ask_for_request(call)?.wait_end(call)?.text().contains("mInputShown=true");
         Ok(requested && call.until(KEYBOARD_OPENS, POLL, || Ok(self.keyboard_shown(call)?.then_some(())))?.is_some())
     }
 
