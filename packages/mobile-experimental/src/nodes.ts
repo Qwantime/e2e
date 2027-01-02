@@ -632,6 +632,16 @@ export function isScrolledAway(point: Point, { parent }: ProjectedNode): boolean
   return false;
 }
 
+export function isScrolledOut({ raw: { rect, hittable }, parent }: ProjectedNode): boolean {
+  if (hittable) return false;
+  for (let current = parent; current !== undefined; current = current.parent) {
+    const box = scrollBox(current);
+    if (box === undefined || !isAndroidClass(current.raw.role)) continue;
+    if ((box.hiddenBelow && rect.y >= box.y + box.height - 1e-6) || (box.hiddenAbove && rect.y + rect.height <= box.y + 1e-6)) return true;
+  }
+  return false;
+}
+
 const HORIZONTAL_SCROLL_KIND = 'horizontal-scroll-view';
 
 const SCROLL_KINDS: ReadonlySet<string> = new Set([
