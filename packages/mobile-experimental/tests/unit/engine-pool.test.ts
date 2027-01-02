@@ -256,6 +256,42 @@ describe('prepare', () => {
     await expect(h.prepare({ reservedResources: ['00008150-001a2b3c4d5e6f70'] })).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' });
   });
 
+  it('takes the free one of two devices with one name when the other is reserved for this run or driven by this worker', async () => {
+    const h = harness({ device: 'iPhone 17' });
+    h.fake.list({ id: 'U-A', name: 'iPhone 17' }, { id: 'U-B', name: 'iPhone 17' });
+    const first = await h.prepare();
+    expect(driven(first.resources)).toEqual(['U-A']);
+    expect(driven((await h.prepare({ targetName: 'other', reservedResources: ['U-A'] })).resources)).toEqual(['U-B']);
+    await expect(h.prepare({ overrides: { device: 'U-A' }, reservedResources: ['U-A'] })).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' });
+    await expect(h.prepare({ reservedResources: ['U-A', 'U-B'] })).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' });
+
+    const worker = harness({ device: 'iPhone 17' });
+    worker.fake.list({ id: 'U-A', name: 'iPhone 17' }, { id: 'U-B', name: 'iPhone 17' });
+    await worker.start({ resource: (await worker.prepare()).resources![0]! });
+    await worker.open();
+    expect(surfaceOf(await worker.open())!.boundDevice).toMatchObject({ deviceId: 'U-B' });
+  });
+
+  it('takes a listed free device before the same-name twin of a reserved one', async () => {
+    const twins = [{ id: 'U-A', name: 'iPhone 17' }, { id: 'U-B', name: 'iPhone 17' }] as const;
+    const pad = { id: 'U-PAD', name: 'iPad' };
+    const h = harness({ device: ['iPhone 17', 'iPad'] });
+    h.fake.list(...twins, pad);
+    expect(driven((await h.prepare({ reservedResources: ['U-A'] })).resources)).toEqual(['U-PAD']);
+    expect(driven((await h.prepare({ targetName: 'other', reservedResources: ['U-A', 'U-PAD'] })).resources)).toEqual(['U-B']);
+
+    const unlisted = harness({ device: ['iPhone 17'] });
+    unlisted.fake.list(...twins, pad);
+    expect(driven((await unlisted.prepare({ reservedResources: ['U-A'] })).resources)).toEqual(['U-B']);
+
+    const worker = harness({ device: ['iPhone 17', 'iPad'] });
+    worker.fake.list(...twins, pad);
+    await worker.start({ resource: (await worker.prepare()).resources![0]! });
+    await worker.open();
+    expect(surfaceOf(await worker.open())!.boundDevice).toMatchObject({ deviceId: 'U-PAD' });
+    expect(surfaceOf(await worker.open())!.boundDevice).toMatchObject({ deviceId: 'U-B' });
+  });
+
   it('lists no devices for a target that names its device by simulator UDID or emulator serial', async () => {
     for (const [device, platform] of [['emulator-5556', 'android'], [HELD_UDID, 'ios']] as const) {
       const h = harness({ device, platform });
