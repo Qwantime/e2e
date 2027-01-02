@@ -355,6 +355,35 @@ fn a_second_start_that_android_refuses_leaves_an_app_that_may_be_open() {
 const TASKS: &str = "  taskId=8: com.android.settings/com.android.settings.Settings bounds=[0,0][1080,2424] userId=0 visible=true\n  \
      taskId=7: dev.app/dev.app.Main bounds=[0,0][1080,2424] userId=0 visible=false topActivity=ComponentInfo{dev.app/dev.app.Main}";
 
+#[test]
+fn open_app_succeeds_when_apps_own_visible_task_hosts_a_foreign_top_activity() {
+    let hosted = "  taskId=7: com.android.settings/.Settings bounds=[0,0][1080,2424] userId=0 visible=true topActivity=ComponentInfo{com.google.android.settings.intelligence/.SearchActivity}";
+    let service = move |asked: &str, stream: &mut TcpStream| {
+        let answer = match words(asked) {
+            Some(command) if command.starts_with("package resolve-activity") => b"com.android.settings/.Settings".to_vec(),
+            Some(command) if command.starts_with("package path") => b"package:/system/priv-app/Settings/Settings.apk".to_vec(),
+            Some(command) if command.starts_with("activity start-activity") => b"Status: ok\nActivity: com.android.settings/.Settings".to_vec(),
+            Some(command) if command == "activity stack list" => hosted.as_bytes().to_vec(),
+            _ => return false,
+        };
+        stream.write_all(&answer).is_ok()
+    };
+    let (_adb, mut session) =
+        phone(
+            service,
+            |operation, _| {
+                if operation == Operation::Foreground as u8 { front("com.google.android.settings.intelligence", 9, false) } else { Vec::new() }
+            },
+        );
+    let params = AppOpenParams { bundle_id: Some("com.android.settings".into()), relaunch: false, ..relaunch() };
+    let opened = session.open_app(&params, &call(10_000)).unwrap();
+    assert_eq!(opened.bundle_id, "com.android.settings");
+
+    // Multi-task Android 9/10 stack where a separate foreign task is on top must not false-match.
+    let shared_stack = "Stack id=1 bounds=[0,0][1080,2424] displayId=0 userId=0\n  taskId=7: com.android.settings/.Settings bounds=[0,0][1080,2424] userId=0 visible=true topActivity=ComponentInfo{com.other.app/.Main}\n  taskId=8: com.other.app/.Main bounds=[0,0][1080,2424] userId=0 visible=true topActivity=ComponentInfo{com.other.app/.Main}";
+    assert!(!control::single_task_stack_hosts(shared_stack, "com.android.settings", "com.other.app", "0"));
+}
+
 /// A phone that says every app started, and has Settings in front until `forward` ran for the start that came after the first.
 /// `tasks` is what it prints of the tasks while the app's process runs, and nothing when it does not.
 fn loses_the_front(tasks: &'static str, forward: impl Fn(&mut TcpStream) -> bool + Send + Sync + 'static) -> (FakeAdb, AndroidSession) {
@@ -415,6 +444,50 @@ fn an_app_that_ended_or_handed_its_link_on_is_not_started_again() {
                 assert_eq!((failure.code, failure.delivered), (DriverErrorCode::AppNotOpen, true));
                 assert!(failure.message.contains("com.android.settings"), "{}", failure.message);
                 assert_eq!(starts(&adb).len(), 1, "{tasks}");
+            });
+        }
+    });
+}
+
+/// An app that closes its own screen after it opened Chrome leaves Chrome in front. Chrome opened before this start says
+/// nothing of the start, and neither does one that another app opened. For a link, Chrome names itself as what opened it.
+#[test]
+fn an_app_that_opens_another_app_as_it_starts_is_open() {
+    let open = |opener: &'static str, action: &'static str, age: &'static str| {
+        let record = format!(
+            "  * Hist  #0: ActivityRecord{{211327690 u0 com.android.chrome/org.chromium.chrome.browser.ChromeTabbedActivity t1624}}\n      \
+             packageName=com.android.chrome processName=com.android.chrome\n      \
+             launchedFromUid=10161 launchedFromPackage={opener} launchedFromFeature=null userId=0\n      \
+             Intent {{ act=android.intent.action.{action} flg=0x14002000 cmp=com.android.chrome/org.chromium.chrome.browser.ChromeTabbedActivity }}\n      \
+             launchFailed=false launchCount=1 lastLaunchTime={age}\n"
+        );
+        let service = move |asked: &str, stream: &mut TcpStream| {
+            let answer = match words(asked) {
+                Some(command) if command.starts_with("package resolve-activity") => b"dev.app/.Main".to_vec(),
+                Some(command) if command.starts_with("activity start-activity") => b"Status: ok\nActivity: dev.app/.Main".to_vec(),
+                None if asked.contains("dumpsys activity -p 'com.android.chrome' activities") => [packet(1, record.as_bytes()), packet(3, &[0])].concat(),
+                None if asked.contains("pidof 'dev.app' >/dev/null") => packet(3, &[0]),
+                None if asked.contains("pidof 'dev.app'") => [packet(1, b"4242"), packet(3, &[0])].concat(),
+                _ => return false,
+            };
+            stream.write_all(&answer).is_ok()
+        };
+        let (adb, mut session) =
+            phone(service, |operation, _| if operation == Operation::Foreground as u8 { front("com.android.chrome", 9, false) } else { Vec::new() });
+        let opened = session.open_app(&relaunch(), &call(60_000));
+        assert_eq!(starts(&adb).len(), 1);
+        opened
+    };
+    std::thread::scope(|scope| {
+        for (opener, action, age) in [("dev.app", "MAIN", "0"), ("dev.app", "MAIN", "-120ms"), ("com.android.chrome", "VIEW", "-120ms")] {
+            scope.spawn(move || assert_eq!(open(opener, action, age).unwrap().bundle_id, "dev.app"));
+        }
+        let unrelated = [("dev.app", "MAIN", "-1m2s345ms"), ("com.android.chrome", "VIEW", "-1m2s345ms"), ("com.android.chrome", "MAIN", "-120ms")];
+        for (opener, action, age) in unrelated {
+            scope.spawn(move || {
+                let failure = open(opener, action, age).unwrap_err();
+                assert_eq!(failure.code, DriverErrorCode::AppNotOpen);
+                assert!(failure.hint.is_some_and(|hint| hint.contains("the app runs")), "{opener} {action} {age}");
             });
         }
     });
