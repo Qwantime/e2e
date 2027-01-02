@@ -239,6 +239,32 @@ describe('locator expressions over a device snapshot', () => {
       expect.objectContaining({ code: 'UNSUPPORTED_CAPABILITY' }),
     );
   });
+
+  it('prefers the form control over same-named HTML label nodes for getByLabel inside an Android WebView', () => {
+    const { index } = project([
+      { depth: 0, role: 'android.widget.FrameLayout' },
+      { depth: 1, role: 'android.webkit.WebView', label: 'Form' },
+      { depth: 2, role: 'android.view.View', label: 'Email' },
+      { depth: 2, role: 'android.widget.EditText', placeholder: 'Email', identifier: 'email', editable: true },
+      { depth: 2, role: 'android.widget.TextView', label: 'Phone' },
+      { depth: 2, role: 'android.widget.EditText', placeholder: 'Phone', identifier: 'phone', editable: true },
+      { depth: 2, role: 'android.view.View', label: 'Code' },
+      { depth: 2, role: 'android.widget.EditText', placeholder: 'Code', identifier: 'code1', editable: true },
+      { depth: 2, role: 'android.widget.EditText', placeholder: 'Code', identifier: 'code2', editable: true },
+      { depth: 2, role: 'android.view.View', label: 'Address' },
+      { depth: 3, role: 'android.widget.EditText', placeholder: 'City', identifier: 'city', editable: true },
+      { depth: 2, role: 'android.widget.EditText', placeholder: 'Address', identifier: 'addr', editable: true },
+      { depth: 1, role: 'android.widget.TextView', label: 'Native' },
+      { depth: 1, role: 'android.widget.Switch', label: 'Native' },
+    ]);
+    const pick = (label: string) => resolveExpression(query('label', label), index, 'android').map((entry) => [entry.node.role, entry.node.testId]);
+    expect(pick('Email')).toEqual([['textbox', 'email']]);
+    expect(pick('Phone')).toEqual([['textbox', 'phone']]);
+    expect(pick('Code')).toEqual([['textbox', 'code1'], ['textbox', 'code2']]);
+    expect(pick('Native')).toEqual([['text', undefined], ['switch', undefined]]);
+    const scopedCity: LocatorExpression = { kind: 'query', scope: query('label', 'Address'), query: { kind: 'label', value: exact('City') } };
+    expect(resolveExpression(scopedCity, index, 'android').map((entry) => entry.node.testId)).toEqual(['city']);
+  });
 });
 
 it('finds a node of the app behind the one in front only where the one in front has no match, and never by its role', () => {
