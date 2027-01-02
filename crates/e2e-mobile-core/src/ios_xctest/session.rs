@@ -164,6 +164,11 @@ pub trait Host: Send + Sync {
     fn uninstall(&self, bundle_id: &str, call: &Call) -> Outcome<bool>;
     fn list_apps(&self, call: &Call) -> Outcome<Vec<InstalledAppInfo>>;
 
+    /// `install`, and whether the device had this very build, so that the app was only ended.
+    fn install_once(&self, params: &AppInstallParams, call: &Call) -> Outcome<(InstalledAppInfo, bool)> {
+        Ok((self.install(params, call)?, false))
+    }
+
     fn is_locked(&self, call: &Call) -> Outcome<bool> {
         Err(unsupported(call, "a simulator has no lock state to read"))
     }
@@ -2331,7 +2336,12 @@ impl MobileSession for Session {
     }
 
     fn install_app(&mut self, params: &AppInstallParams, call: &Call) -> Outcome<InstalledAppInfo> {
-        self.host.install(params, call)
+        let (app, skipped) = self.host.install_once(params, call)?;
+        if skipped {
+            self.forget(&app.bundle_id, Ok(()))?;
+            self.wait_until_left(&app.bundle_id, call)?;
+        }
+        Ok(app)
     }
 
     fn uninstall_app(&mut self, bundle_id: &str, call: &Call) -> Outcome<bool> {
