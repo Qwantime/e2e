@@ -769,6 +769,8 @@ describe('context apps and settings', () => {
     await device.setNetwork('online');
     await device.setAirplaneMode(false);
     await expect(device.setNetwork('bogus' as 'online')).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await expect(device.setAirplaneMode('true' as unknown as boolean)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await expect(device.setAirplaneMode(undefined as unknown as boolean)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
     await expect(device.setClipboard(123 as unknown as string)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
     expect(ios.fake.calls).toHaveLength(before);
 
@@ -780,6 +782,7 @@ describe('context apps and settings', () => {
     await radios.setNetwork('online');
     await radios.setAirplaneMode(true);
     await radios.setAirplaneMode(false);
+    await expect(radios.setAirplaneMode(undefined as unknown as boolean)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
     expect(android.fake.sent(count)).toEqual([
       ['setWifi', false],
       ['setWifi', true],
