@@ -206,9 +206,11 @@ export class NodeAction {
   }
 
   private async focus(target: NodeBinding): Promise<unknown> {
-    if (target.node.role !== 'textbox') throw unsupported(`only editable fields take focus; node ${target.id} is ${target.node.role ?? 'unknown'}`);
+    if (!isFocusableField(target.node)) throw unsupported(`only editable fields take focus; node ${target.id} is ${target.node.role ?? 'unknown'}`);
     if (this.deterministic && this.fieldFocus(target) === 'confirmed') return undefined;
-    return this.tap(target);
+    const { aim, found } = await this.reach(target);
+    if (!isFocusableField(found.node)) throw unsupported(`only editable fields take focus; node ${found.id} is ${found.node.role ?? 'unknown'}`);
+    return this.input.send((call) => this.driver.tap(aim, call));
   }
 
   private async multiTap(target: NodeBinding, count: number): Promise<unknown> {
@@ -357,8 +359,8 @@ export class NodeAction {
 
   private fieldFocus(field: NodeBinding): 'pending' | 'confirmed' | undefined {
     const screen = this.host.rest.unchanged;
-    const { role, states } = field.node;
-    if (screen?.capture.focusRead === undefined || !screen.read.complete || field.aim === undefined || role !== 'textbox') return undefined;
+    const { states } = field.node;
+    if (screen?.capture.focusRead === undefined || !screen.read.complete || field.aim === undefined || !isFocusableField(field.node)) return undefined;
     if (states?.disabled || states?.hidden || states?.secure || states?.readonly) return undefined;
     const { index } = screen;
     if (!index.some((entry) => entry.id === field.id)) return undefined;
@@ -395,4 +397,8 @@ export class NodeAction {
     if (found.node.role !== original.node.role) throw coverMoved(original);
     return found;
   }
+}
+
+function isFocusableField({ role, states }: NodeBinding['node']): boolean {
+  return role === 'textbox' || role === 'searchbox' || (role === 'combobox' && states?.readonly === false);
 }
