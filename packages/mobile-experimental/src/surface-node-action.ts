@@ -351,6 +351,7 @@ export class NodeAction {
     if (aim.blocked === 'covered' && aim.underAlert !== undefined) throw coveredRefusal(underSystemAlert(`node ${entry.id}`, aim.underAlert.title));
     if (aim.inGestureStrip && kind === 'hover') return { aim, found };
     if (aim.inGestureStrip) throw coveredRefusal(`${inGestureStrip(`node ${entry.id}`)}, and nothing it is in scrolls it out. screen.tapAt() still taps there.`);
+    if (aim.cutOff) throw coveredRefusal(`node ${entry.id} is cut off at the edge of the list or view it scrolls in, with too little in view to tap; call scrollIntoView() on it first. Nothing was sent.`);
     if (aim.blocked === 'covered') throw coveredRefusal(`node ${entry.id} is covered where a tap would land, or scrolled out of view. Nothing was sent.`);
     return { aim, found };
   }
