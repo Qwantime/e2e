@@ -19,7 +19,11 @@ export function listDevices(driver: MobileDriver, platform: MobilePlatform, sign
 }
 
 function normalizeDeviceName(name: string): string {
-  return name.trim().toLowerCase().replaceAll(/[\s_]+/g, ' ');
+  return name.trim().toLowerCase().replaceAll(/[\s_-]+/g, ' ');
+}
+
+function normalizeLooseDeviceName(name: string): string {
+  return name.trim().toLowerCase().replaceAll(/[^\p{L}\p{N}+]+/gu, ' ').trim();
 }
 
 function newerFirst(a: PoolDevice, b: PoolDevice): number {
@@ -46,10 +50,24 @@ export function findDevice<Device extends PoolDevice>(named: string, listed: rea
   const id = named.toLowerCase();
   const byId = listed.find((device) => device.id.toLowerCase() === id);
   if (byId !== undefined) return byId;
+  const literal = named.trim().toLowerCase();
   const name = normalizeDeviceName(named);
+  const loose = normalizeLooseDeviceName(named);
+  const tier = (device: Device): number => {
+    if (device.name.trim().toLowerCase() === literal) return 0;
+    if (normalizeDeviceName(device.name) === name) return 1;
+    if (normalizeLooseDeviceName(device.name) === loose) return 2;
+    return 3;
+  };
   return listed
-    .filter((device) => normalizeDeviceName(device.name) === name)
-    .toSorted((a, b) => Number(taken.includes(a)) - Number(taken.includes(b)) || Number(b.booted) - Number(a.booted) || newerFirst(a, b))[0];
+    .filter((device) => tier(device) < 3)
+    .toSorted(
+      (a, b) =>
+        Number(taken.includes(a)) - Number(taken.includes(b))
+        || tier(a) - tier(b)
+        || Number(b.booted) - Number(a.booted)
+        || newerFirst(a, b),
+    )[0];
 }
 
 function formatDevice({ id, name }: PoolDevice): string {

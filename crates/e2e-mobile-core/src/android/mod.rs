@@ -113,11 +113,16 @@ fn describe(server: &Server, listed: &Listed, call: &Call) -> DeviceInfo {
     // All of them take as long as one does.
     let read = || Some(server.device(&listed.serial, &limited).ok()?.shell("getprop", &limited).ok()?.text());
     let properties = if listed.is_ready() { read() } else { None }.unwrap_or_default();
-    let [release, characteristics, avd, qemu] =
-        ["ro.build.version.release", "ro.build.characteristics", "ro.boot.qemu.avd_name", "ro.boot.qemu"].map(|name| property(&properties, name));
+    let [release, characteristics, avd, qemu, model] =
+        ["ro.build.version.release", "ro.build.characteristics", "ro.boot.qemu.avd_name", "ro.boot.qemu", "ro.product.model"]
+            .map(|name| property(&properties, name));
     DeviceInfo {
         id: listed.serial.clone(),
-        name: avd.map(|avd| avd.replace('_', " ")).or_else(|| listed.model.clone()).unwrap_or_else(|| listed.serial.clone()),
+        name: avd
+            .map(|avd| avd.replace('_', " "))
+            .or_else(|| model.map(str::to_owned))
+            .or_else(|| listed.model.clone())
+            .unwrap_or_else(|| listed.serial.clone()),
         platform: Platform::Android,
         kind: kind_of(&listed.serial, characteristics.unwrap_or_default(), qemu == Some("1")),
         backend: DeviceBackend::Android,
@@ -143,7 +148,8 @@ fn list_all(server: &Server, avds: &[emulator::Avd], call: &Call) -> Outcome<Dev
     };
     call.check()?;
     for avd in avds {
-        let runs = list.devices.iter().any(|device| device.kind != DeviceKind::Device && device.name == avd.name.replace('_', " "));
+        let wanted = avd.name.replace('_', " ");
+        let runs = list.devices.iter().any(|device| device.kind != DeviceKind::Device && device.name.replace('_', " ") == wanted);
         if !runs {
             list.devices.push(avd.info());
         }
