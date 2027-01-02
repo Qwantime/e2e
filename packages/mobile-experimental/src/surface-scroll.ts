@@ -229,6 +229,7 @@ export class SurfaceScroll {
     }
     if (centring.drags.length === 0 && isInView(found, centring.region)) return;
     let left = isInView(found, centring.region) ? fromMiddle(found, centring.region) : Infinity;
+    let finishing = false;
     for (;;) {
       const current: Centring = centring;
       const { region, drags } = current;
@@ -242,12 +243,21 @@ export class SurfaceScroll {
       const places = this.placesOf(entry, screen);
       const shown = places.filter((place) => isInView(place, region));
       if (shown[0] !== undefined) {
-        if (!clearCover) return;
-        const last = left;
-        left = fromMiddle(shown[0], region);
-        const next: Centring | undefined = last - left < region.height * LEAST_PROGRESS ? undefined : this.uncovering(shown, screen);
-        if (next === undefined) return;
-        centring = next;
+        if (clearCover) {
+          const last = left;
+          left = fromMiddle(shown[0], region);
+          const next: Centring | undefined = last - left < region.height * LEAST_PROGRESS ? undefined : this.uncovering(shown, screen);
+          if (next !== undefined) {
+            centring = next;
+            continue;
+          }
+        }
+        if (finishing || drags.length === 0 || regionSignature(screen.index, region) === before) return;
+        const more = this.centring(shown[0], screen);
+        const neededMs = more === undefined ? 0 : more.drags.length * SCROLL_STEP.durationMs + 500;
+        if (more === undefined || more.covered || more.drags.length === 0 || input.remainingMs() <= neededMs) return;
+        finishing = true;
+        centring = more;
         continue;
       }
       [found] = places;
