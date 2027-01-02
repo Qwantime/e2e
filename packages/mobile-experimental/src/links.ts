@@ -97,10 +97,12 @@ export function checkLinkBase(value: unknown): string | undefined {
   return value;
 }
 
+const OPAQUE_SCHEMES: ReadonlySet<string> = new Set(['tel:', 'mailto:', 'sms:', 'geo:', 'urn:']);
+
 export function joinLink(linkBase: string, link: string): string {
   if (HAS_SCHEME.test(link)) return link;
   const tail = link.replace(/^\/+/, '');
-  if (linkBase.endsWith('://')) return `${linkBase}${tail}`;
+  if (linkBase.endsWith('://') || OPAQUE_SCHEMES.has(linkBase.toLowerCase())) return `${linkBase}${tail}`;
   return `${linkBase.replace(/\/+$/, '')}/${tail}`;
 }
 
