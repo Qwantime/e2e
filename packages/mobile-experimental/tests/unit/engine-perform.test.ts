@@ -1148,4 +1148,53 @@ describe('session hooks, viewport swipe, location, artifacts', () => {
     await perform(located!.ref, { kind: 'tap', position: { x: 5, y: 6 } }, testCall());
     expect(h.fake.of('tap', afterPair)).toEqual([{ point: { x: 45, y: 416 } }]);
   });
+
+  it('refuses hover and drop targets that are off screen or under the keyboard while allowing hover in the gesture strip', async () => {
+    const h = harness({ platform: 'android' });
+    let keyboard: { state: 'visible' | 'absent'; frame?: { x: number; y: number; width: number; height: number } } = {
+      state: 'visible',
+      frame: { x: 0, y: 560, width: 390, height: 284 },
+    };
+    h.fake.respond('snapshot', () => ({
+      viewport: { width: 390, height: 844 },
+      gestureTop: 810,
+      keyboard,
+      nodes: [
+        { depth: 0, role: 'android.widget.FrameLayout', rect: { x: 0, y: 0, width: 390, height: 844 } },
+        { depth: 1, role: 'android.widget.Button', label: 'Source', rect: { x: 20, y: 100, width: 100, height: 48 } },
+        { depth: 1, role: 'android.widget.Button', label: 'Offscreen', rect: { x: 20, y: 920, width: 100, height: 48 } },
+        { depth: 1, role: 'android.widget.Button', label: 'UnderKB', hittable: false, rect: { x: 20, y: 620, width: 100, height: 48 } },
+        { depth: 1, role: 'android.widget.Button', label: 'Covered', hittable: false, rect: { x: 160, y: 100, width: 100, height: 48 } },
+        { depth: 1, role: 'android.widget.Button', label: 'BottomBar', hittable: false, underGestures: true, rect: { x: 20, y: 816, width: 100, height: 24 } },
+      ],
+    }));
+    await openHandle(h);
+    const { root } = await h.handle.observe!({}, operation());
+    const byName = (name: string) => root.children![0]!.children!.find((node) => node.name === name)!;
+    const source = byName('Source');
+    const offscreen = byName('Offscreen');
+    const underKb = byName('UnderKB');
+    const covered = byName('Covered');
+
+    let before = h.fake.calls.length;
+    await expect(h.handle.perform!(offscreen.ref, { kind: 'hover' }, operation())).rejects.toMatchObject({ code: 'NOT_ACTIONABLE' });
+    await expect(h.handle.perform!(underKb.ref, { kind: 'hover' }, operation())).rejects.toMatchObject({ code: 'NOT_ACTIONABLE' });
+    await expect(h.handle.perform!(source.ref, { kind: 'dragTo', target: offscreen.ref }, operation())).rejects.toMatchObject({ code: 'NOT_ACTIONABLE' });
+    await expect(h.handle.perform!(source.ref, { kind: 'dragTo', target: underKb.ref }, operation())).rejects.toMatchObject({ code: 'NOT_ACTIONABLE' });
+    await expect(h.handle.perform!(source.ref, { kind: 'dragTo', target: covered.ref }, operation())).rejects.toMatchObject({ code: 'NOT_ACTIONABLE', message: expect.stringContaining('covered') });
+    expect(h.fake.of('hover', before)).toEqual([]);
+    expect(h.fake.of('drag', before)).toEqual([]);
+
+    keyboard = { state: 'absent' };
+    const { root: afterRoot } = await h.handle.observe!({}, operation());
+    const afterByName = (name: string) => afterRoot.children![0]!.children!.find((node) => node.name === name)!;
+    const bottomBar = afterByName('BottomBar');
+    const sourceAfter = afterByName('Source');
+    before = h.fake.calls.length;
+    await h.handle.perform!(bottomBar.ref, { kind: 'hover' }, operation());
+    await h.handle.perform!(sourceAfter.ref, { kind: 'dragTo', target: bottomBar.ref }, operation());
+    expect(h.fake.of('hover', before)).toHaveLength(1);
+    expect(h.fake.of('drag', before)).toHaveLength(1);
+    expect(h.fake.of('swipe', before)).toEqual([]);
+  });
 });
